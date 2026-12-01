@@ -34,6 +34,86 @@ const QML_LABEL_CAPS = {
   leaflet:    { hollowHalo: true,  obstacle: "bbox" },
 };
 
+// エンジン別のレンダラ/シンボル能力。false=そのエンジンの API では描けない
+// (実装ではなくエンジン非対応として処理し、専用の警告を出す)。
+// テーブルに無いエンジン名は能力不明として従来の汎用警告のままにする。
+//   extrusion   : 25dRenderer の押出し(Cesium polygon.extrudedHeight /
+//                 MapLibre fill-extrusion / Navara extrudedHeight)
+//   heatmap     : ネイティブ/プラグインのヒートマップ描画
+//   patternFill : 画像タイル等のパターン塗り(fill-pattern/CanvasPattern/
+//                 SVG<pattern>/ImageMaterialProperty)
+//   inverted    : invertedPolygonRenderer の全面マスク
+//   cluster     : pointCluster の集約表示
+//   displacement: pointDisplacement のリング/グリッド配置
+//   decorArrow  : ArrowLine の矢印ポリゴン
+//   decorMarker : MarkerLine/HashLine の繰り返し装飾
+//   decorRaster : RasterLine の画像繰り返し
+//   decorLinref : LinearReferencing の里程標
+//   decorInterp : InterpolatedLine/Lineburst のセグメント補間
+const QML_ENGINE_CAPS = {
+  cesium:     { extrusion: true,  heatmap: true,  patternFill: true,  inverted: true,  cluster: true,  displacement: true,  decorArrow: true,  decorMarker: true,  decorRaster: false, decorLinref: true,  decorInterp: true  },
+  maplibre:   { extrusion: true,  heatmap: true,  patternFill: true,  inverted: true,  cluster: true,  displacement: true,  decorArrow: true,  decorMarker: true,  decorRaster: true,  decorLinref: true,  decorInterp: true  },
+  openlayers: { extrusion: false, heatmap: true,  patternFill: true,  inverted: true,  cluster: true,  displacement: true,  decorArrow: true,  decorMarker: true,  decorRaster: false, decorLinref: true,  decorInterp: true  },
+  leaflet:    { extrusion: false, heatmap: true,  patternFill: true,  inverted: true,  cluster: true,  displacement: true,  decorArrow: true,  decorMarker: true,  decorRaster: false, decorLinref: true,  decorInterp: true  },
+  navara:     { extrusion: true,  heatmap: false, patternFill: false, inverted: true,  cluster: false, displacement: true,  decorArrow: true,  decorMarker: true,  decorRaster: false, decorLinref: true,  decorInterp: true  },
+  gsimaps:    { extrusion: false, heatmap: false, patternFill: false, inverted: true,  cluster: false, displacement: true,  decorArrow: true,  decorMarker: true,  decorRaster: false, decorLinref: true,  decorInterp: true  },
+};
+
+// 画像タイル(パターン)に変換される塗りシンボルクラス。CentroidFill は
+// パターンではなく interior 点マーカー経路なので含めない
+const QML_PATTERN_FILL_CLASSES = new Set([
+  "SVGFill", "RasterFill", "LinePatternFill", "PointPatternFill",
+  "RandomMarkerFill", "ShapeburstFill", "GradientFill",
+]);
+
+// 線装飾シンボルクラス → QML_ENGINE_CAPS のキー
+const QML_DECOR_CAP = {
+  ArrowLine: "decorArrow",
+  MarkerLine: "decorMarker",
+  HashLine: "decorMarker",
+  RasterLine: "decorRaster",
+  LinearReferencing: "decorLinref",
+  InterpolatedLine: "decorInterp",
+  Lineburst: "decorInterp",
+};
+
+// compileQmlStyle 内でエンジン能力を検査し、そのエンジンの API では描けない
+// 機能だけ「このエンジンでは未対応です」と警告する(実装ギャップと区別する)
+function warnEngineUnsupported(renderer, engine, warnings) {
+  const caps = engine ? QML_ENGINE_CAPS[engine] : null;
+  if (!caps || !renderer) return;
+  if (renderer.d25 && !caps.extrusion)
+    warnOnce(warnings, "25dRenderer の押出しはこのエンジンでは未対応です(平面に描画)");
+  if (renderer.heatmap) {
+    // 汎用文(対応エンジンのみ…)は常に除去し、未対応時のみエンジン別文を出す
+    warnings.delete("heatmapRenderer は対応エンジンのみネイティブ描画です(未対応エンジンは点シンボルで近似)");
+    if (!caps.heatmap)
+      warnOnce(warnings, "heatmapRenderer はこのエンジンでは未対応です(点シンボルで近似)");
+  }
+  if (renderer.inverted && !caps.inverted)
+    warnOnce(warnings, "invertedPolygonRenderer はこのエンジンでは未対応です");
+  if (renderer.cluster?.kind === "displacement" && !caps.displacement) {
+    warnings.delete("pointDisplacement はリング/グリッド配置と輪郭円を再現します(グルーピングは距離近似)");
+    warnOnce(warnings, "pointDisplacement のリング/グリッド配置はこのエンジンでは未対応です(個別描画で近似)");
+  }
+  else if (renderer.cluster?.kind === "cluster" && !caps.cluster)
+    warnOnce(warnings, "pointCluster の集約表示はこのエンジンでは未対応です(個別描画で近似)");
+  const badFill = new Set(), badDecor = new Set();
+  const scan = sym => {
+    for (const l of sym?.layers || []) {
+      if (!caps.patternFill && QML_PATTERN_FILL_CLASSES.has(l.cls)) badFill.add(l.cls);
+      const dk = QML_DECOR_CAP[l.cls];
+      if (dk && !caps[dk]) badDecor.add(l.cls);
+      if (l.subSymbol) scan(l.subSymbol);
+    }
+  };
+  for (const sym of renderer.symbols?.values?.() || []) scan(sym);
+  if (badFill.size)
+    warnOnce(warnings, `パターン塗り(${[...badFill].join("/")})はこのエンジンでは未対応です(単色で代替)`);
+  if (badDecor.size)
+    warnOnce(warnings, `線装飾(${[...badDecor].join("/")})はこのエンジンでは未対応です(単色線で近似)`);
+}
+
 // "r,g,b,a[,spec:...]" / "#rrggbb[aa]" / "r,g,b" → [r,g,b,a] (0-1 float)
 function parseQgisColor(value, fallback = null) {
   if (value == null) return fallback;
@@ -379,7 +459,13 @@ function parseDataDefined(symbolOrLayerEl) {
     if (!def || typeof def !== "object") continue;
     const active = String(def.active ?? "0") === "1" || String(def.active).toLowerCase() === "true";
     if (!active) continue;
-    out[name] = { expression: def.expression ?? "", field: def.field ?? "", type: String(def.type ?? "") };
+    out[name] = {
+      expression: def.expression ?? "",
+      field: def.field ?? "",
+      type: String(def.type ?? ""),
+      // QgsProperty::Static(type=1) は expression/field ではなく val に値が入る
+      value: def.val ?? def.value,
+    };
   }
   return out;
 }
@@ -441,6 +527,23 @@ export function parseBlankSegments(str) {
   return parts;
 }
 
+// QGIS 4.2/4.4: templated line extra items ("x y angle[,x y angle…]")。
+// 座標はレイヤ CRS、角度は degree。QgsSymbolLayerUtils::parseExtraItems 相当。
+export function parseExtraItems(str) {
+  if (str == null || String(str).trim() === "") return [];
+  const out = [];
+  for (const part of String(str).split(",")) {
+    const bits = part.trim().split(/\s+/).filter(Boolean);
+    if (bits.length !== 3) return null;
+    const nums = bits.map(Number);
+    if (nums.some(v => !Number.isFinite(v))) return null;
+    const angle = nums[2];
+    if (angle < 0 || angle > 360) return null;
+    out.push({ x: nums[0], y: nums[1], angle });
+  }
+  return out;
+}
+
 // decor.blankSegments → 線上距離 d が空白内かを返す判定関数。
 // BlankSegmentsWalker 準拠: 距離が [start,end] に入る標点は描画しない。
 // partIdx はマルチパート/リング index(線では part、面リングは ring 相当)。
@@ -479,6 +582,7 @@ function ddValue(dd, names, props, fallback) {
       if (v !== undefined && v !== null) return v;
     }
     if (entry.field && props && props[entry.field] !== undefined) return props[entry.field];
+    if (entry.value != null && entry.value !== "") return entry.value;
   }
   return fallback;
 }
@@ -1625,24 +1729,46 @@ function compileRenderer(rendererEl, warnings) {
       const cats = [];
       const catEl = [...rendererEl.children].find(c => c.tagName === "categories");
       let elseSymbol = null;
+      // QGIS 4.x: 複数値カテゴリは <category><val value=.. type=../></category>、
+      // fallback(全てのその他)は value="NULL" type="NULL" で出力される
+      const typedCatValue = (v, type) => {
+        if (String(type || "").toUpperCase() === "NULL") return null;
+        if (/^(int|integer|long|longlong|ulonglong|double|float|number)$/i.test(String(type || ""))) return Number(v);
+        if (/^bool$/i.test(String(type || ""))) return String(v).toLowerCase() === "true" || v === "1";
+        return v;
+      };
       for (const c of catEl?.children || []) {
         if (c.tagName !== "category") continue;
-        const value = c.getAttribute("value") ?? "";
         const symbolName = c.getAttribute("symbol") || "";
-        const label = c.getAttribute("label") || String(value);
         const render = c.getAttribute("render") !== "false";
-        if (value === "" || value == null) {
-          // 「その他」カテゴリ(ELSE 相当)も凡例に載せる。空 value が複数あっても1件だけ
+        const vals = [...c.children].filter(x => x.tagName === "val")
+          .map(x => typedCatValue(x.getAttribute("value") ?? "", x.getAttribute("type")));
+        const hasValueAttr = c.hasAttribute("value");
+        const raw = c.getAttribute("value") ?? "";
+        const type = c.getAttribute("type") || "";
+        const value = hasValueAttr ? typedCatValue(raw, type) : null;
+        const label = c.getAttribute("label") || (vals.length ? vals.map(String).join(", ") : String(raw));
+        const isFallback = !vals.length && (!hasValueAttr || raw === "" || String(type).toUpperCase() === "NULL");
+        if (isFallback) {
+          // 「その他」カテゴリ(ELSE 相当)も凡例に載せる。複数あっても1件だけ
           if (!elseSymbol && symbolName) { elseSymbol = symbolName; legend.push({ label, symbolName }); }
         }
-        else { cats.push({ value, symbolName, render }); legend.push({ label, symbolName }); }
+        else {
+          cats.push({ value: vals.length ? null : value, values: vals.length ? vals : null, symbolName, render });
+          legend.push({ label, symbolName });
+        }
       }
+      const catMatches = (catValue, v) =>
+        catValue == v || String(catValue) === String(v)
+        || (catValue == null && (v == null || v === ""));
       return {
         evaluate(props) {
           const v = getAttr(props);
           for (const cat of cats) {
             if (!cat.render) continue;
-            if (cat.value == v || String(cat.value) === String(v)) return [cat.symbolName];
+            if (cat.values?.length) {
+              if (cat.values.some(cv => catMatches(cv, v))) return [cat.symbolName];
+            } else if (catMatches(cat.value, v)) return [cat.symbolName];
           }
           return elseSymbol ? [elseSymbol] : [];
         },
@@ -1823,7 +1949,7 @@ function compileRenderer(rendererEl, warnings) {
       const heatmap = {
         radiusPx: Math.max(sizeToPx(rendererEl.getAttribute("radius") ?? 10, rendererEl.getAttribute("radius_unit") || "MM"), 1),
         weightFn: rendererEl.getAttribute("weight_expression") ? compileExpr(rendererEl.getAttribute("weight_expression")) : null,
-        maxValue: Number(rendererEl.getAttribute("maximum_value")) || 0,
+        maxValue: Number(rendererEl.getAttribute("max_value") ?? rendererEl.getAttribute("maximum_value")) || 0,
         ramp,
         quality: Number(rendererEl.getAttribute("quality")) || 0,
       };
@@ -2121,8 +2247,9 @@ export function rgbaToCss(rgba) {
 // ---------------------------------------------------------------------------
 
 // マーカーのオフセット("x,y" + offset_unit)とアンカー点
-// (horizontal_anchor_point/vertical_anchor_point または anchor_x/anchor_y: 0..1)を
-// ピクセルオフセットへ正規化する。アンカーはシンボル内の基準点(0.5=中央)で、
+// (horizontal_anchor_point/vertical_anchor_point: enum 0=Left/Top,1=Center,
+// 2=Right/Bottom。anchor_x/anchor_y は 0..1 小数)をピクセルオフセットへ
+// 正規化する。アンカーはシンボル内の基準点(0.5=中央)で、
 // (0.5-anchor)*sizePx だけ描画位置がずれる
 function markerOffsetPx(p, dd, props, sizePx) {
   const raw = String(ddValue(dd, ["offset"], props, p.offset ?? "0,0"));
@@ -2130,10 +2257,19 @@ function markerOffsetPx(p, dd, props, sizePx) {
   const unit = p.offset_unit || "MM";
   let ox = sizeToPx(ox0 || 0, unit);
   let oy = -sizeToPx(oy0 || 0, unit);
-  const ax = Number(p.horizontal_anchor_point ?? p.anchor_x);
-  const ay = Number(p.vertical_anchor_point ?? p.anchor_y);
-  if (Number.isFinite(ax) && ax !== 0.5) ox += (ax - 0.5) * (sizePx || 0);
-  if (Number.isFinite(ay) && ay !== 0.5) oy += (ay - 0.5) * (sizePx || 0);
+  // QML の horizontal_anchor_point/vertical_anchor_point は enum 整数
+  // (0=Left/Top, 1=Center, 2=Right/Bottom)。anchor_x/anchor_y 形式の
+  // 0..1 小数も受け付ける。アンカー=端なら、その端が地物点へ来るよう
+  // シンボルを (0.5-frac)*sizePx だけずらす(Top/Left → +size/2)
+  const toFrac = v => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return null;
+    return Number.isInteger(n) && n >= 0 && n <= 2 ? n / 2 : n;
+  };
+  const ax = toFrac(p.horizontal_anchor_point ?? p.anchor_x);
+  const ay = toFrac(p.vertical_anchor_point ?? p.anchor_y);
+  if (ax != null && ax !== 0.5) ox += (0.5 - ax) * (sizePx || 0);
+  if (ay != null && ay !== 0.5) oy += (0.5 - ay) * (sizePx || 0);
   return [ox || 0, oy || 0];
 }
 
@@ -2308,7 +2444,7 @@ function resolveMarkerLayerBase(layer, props, images, warnings) {
       if (layer.subSymbol) {
         const sub = resolveSymbolLayers(layer.subSymbol, props, images, warnings);
         if (sub.markers?.length) {
-          warnOnce(warnings, `GeometryGenerator は近似評価です(buffer/translate/centroid/exterior_ring/boundary/convex_hull/envelope 等の常用関数のみ)`);
+          warnOnce(warnings, `GeometryGenerator は近似評価です(buffer/translate/centroid/exterior_ring/boundary/convex_hull/envelope/reverse 等の常用関数のみ)`);
           return [{ gg: { expr, units: p.units, markers: sub.markers } }];
         }
       }
@@ -2782,7 +2918,12 @@ function resolveLineLayerBase(layer, props, warnings, images = null) {
       // 装飾内容を保持し、対応エンジンで形状描画する(#54)
       const decor = buildLineDecor(layer, p, props, images, color, widthUnit, warnings);
       warnOnce(warnings, `ラインシンボル ${layer.cls} は一部エンジンで単色近似です`);
-      return { color: color || [0, 0, 0, 1], widthPx: Math.max(widthPx || sizeToPx(0.26, "MM"), 1), dash: null, decor };
+      // templated line の trim はネイティブ繰り返し配置へジオメトリ切断で
+      // 反映するエンジン(MapLibre 等)用に、従来 SimpleLine と同じ px 近似値も保持する
+      const trimStartPx = decor ? sizeToPx(decor.trimStartNum || 0, decor.trimStartUnit || "MM") || 0 : 0;
+      const trimEndPx = decor ? sizeToPx(decor.trimEndNum || 0, decor.trimEndUnit || "MM") || 0 : 0;
+      return { color: color || [0, 0, 0, 1], widthPx: Math.max(widthPx || sizeToPx(0.26, "MM"), 1), dash: null, decor,
+        ...(trimStartPx || trimEndPx ? { trimStartPx, trimEndPx } : {}) };
     }
     case "GeometryGenerator": {
       const expr = String(p.geometryModifier ?? p.geometry_modifier ?? "") || "$geometry";
@@ -2790,7 +2931,7 @@ function resolveLineLayerBase(layer, props, warnings, images = null) {
         const sub = resolveSymbolLayers(layer.subSymbol, props, images, warnings);
         const line = sub.line;
         if (line) {
-          warnOnce(warnings, `GeometryGenerator は近似評価です(buffer/translate/centroid/exterior_ring/boundary/convex_hull/envelope 等の常用関数のみ)`);
+          warnOnce(warnings, `GeometryGenerator は近似評価です(buffer/translate/centroid/exterior_ring/boundary/convex_hull/envelope/reverse 等の常用関数のみ)`);
           return { gg: { expr, units: p.units, line } };
         }
       }
@@ -2845,6 +2986,23 @@ function buildLineDecor(layer, p, props, images, color, widthUnit, warnings) {
       return parsed;
     })(),
     blankSegmentsUnit: p.blank_segments_unit || "MM",
+    // QGIS 4.2+: trim_distance_start/end は templated line(MarkerLine/HashLine)
+    // にも効く。単位変換は描画側で縮尺に合わせるため生値も保持する。
+    trimStartNum: Number(ddValue(dd, ["trimDistanceStart", "trimStart", "trim_distance_start"], props,
+      p.trim_distance_start ?? p.trim_start ?? 0)) || 0,
+    trimEndNum: Number(ddValue(dd, ["trimDistanceEnd", "trimEnd", "trim_distance_end"], props,
+      p.trim_distance_end ?? p.trim_end ?? 0)) || 0,
+    trimStartUnit: p.trim_distance_start_unit || p.trim_start_unit || "MM",
+    trimEndUnit: p.trim_distance_end_unit || p.trim_end_unit || "MM",
+    // QGIS 4.2+: extraItems は地物属性/式文字列の "x y angle" 列で、
+    // templated line の通常配置に加えて任意位置へ刻み/マーカーを描く。
+    extraItems: (() => {
+      const raw = String(ddValue(dd, ["extraItems", "extra_items"], props, "") || "");
+      if (!raw.trim()) return null;
+      const parsed = parseExtraItems(raw);
+      if (!parsed) warnOnce(warnings, `extra_items の書式が不正です(スキップ): ${raw.slice(0, 50)}`);
+      return parsed?.length ? parsed : null;
+    })(),
   };
   if (cls === "MarkerLine") {
     const markers = layer.subSymbol
@@ -2894,8 +3052,12 @@ function buildLineDecor(layer, p, props, images, color, widthUnit, warnings) {
     const c1 = parseQgisColor(p.color1 ?? p.color ?? p.gradient_color2 ?? p.line_color, [0, 0, 0, 1]);
     const c2 = parseQgisColor(p.color2 ?? p.gradient_color2, null);
     warnOnce(warnings, "Lineburst は始端→終端の色補間で近似します");
+    // InterpolatedLine と同じ描画経路(decor.w1/w2)を使うため line_width を
+    // 補間幅へマップする。未設定だと NaN 幅になって全エンジンで非表示になる
+    const bw = Math.max(sizeToPx(ddValue(dd, ["outlineWidth", "width", "lineWidth", "line_width", "outline_width"], props,
+      p.line_width ?? 0.26), p.line_width_unit || widthUnit || "MM") || 1, 0.5);
     return { kind: "interpolated", c1, c2: c2 || [c1[0], c1[1], c1[2], 0],
-      lineburst: true,
+      lineburst: true, w1: bw, w2: bw,
       direction: String(p.direction ?? ""), rampType: String(p.rampType ?? ""),
       colorType: String(p.color_type ?? ""), discrete: String(p.discrete ?? "0") === "1",
       spec: Number(p.spec ?? 0) || 0, ...decorCommon };
@@ -3154,15 +3316,15 @@ function resolveFillLayerBase(layer, props, images, warnings) {
         const expr = mod || "$geometry";
         const sub = resolveSymbolLayers(layer.subSymbol, props, images, warnings);
         if (/marker|point/i.test(subType) && sub.markers?.length) {
-          warnOnce(warnings, `GeometryGenerator は近似評価です(buffer/translate/centroid/exterior_ring/boundary/convex_hull/envelope 等の常用関数のみ)`);
+          warnOnce(warnings, `GeometryGenerator は近似評価です(buffer/translate/centroid/exterior_ring/boundary/convex_hull/envelope/reverse 等の常用関数のみ)`);
           return { gg: { expr, units: p.units, markers: sub.markers } };
         }
         if (/line/i.test(subType) && sub.line) {
-          warnOnce(warnings, `GeometryGenerator は近似評価です(buffer/translate/centroid/exterior_ring/boundary/convex_hull/envelope 等の常用関数のみ)`);
+          warnOnce(warnings, `GeometryGenerator は近似評価です(buffer/translate/centroid/exterior_ring/boundary/convex_hull/envelope/reverse 等の常用関数のみ)`);
           return { gg: { expr, units: p.units, line: sub.line } };
         }
         if (sub.fillParts?.length || sub.outline) {
-          warnOnce(warnings, `GeometryGenerator は近似評価です(buffer/translate/centroid/exterior_ring/boundary/convex_hull/envelope 等の常用関数のみ)`);
+          warnOnce(warnings, `GeometryGenerator は近似評価です(buffer/translate/centroid/exterior_ring/boundary/convex_hull/envelope/reverse 等の常用関数のみ)`);
           return { gg: { expr, units: p.units, fillParts: sub.fillParts || [{ solid: null }], outline: sub.outline || null } };
         }
       }
@@ -3296,7 +3458,7 @@ export function evalGeomExpr(expr, geom) {
     }
     case "centroid": case "point_on_surface": case "pointonsurface": case "pole_of_inaccessibility": {
       const c = geomCentroid(g(0));
-      return c ? { type: "Point", coordinates: c } : null;
+      return c ? { type: "Point", coordinates: [c.lng, c.lat] } : null;
     }
     case "exterior_ring": {
       const p = g(0);
@@ -3317,6 +3479,13 @@ export function evalGeomExpr(expr, geom) {
       return (T?.simplify && sub)
         ? (T.simplify({ type: "Feature", properties: {}, geometry: sub }, { tolerance: num(1) || 0.0001 })?.geometry ?? sub)
         : sub;
+    }
+    case "reverse": {
+      // 頂点順序の反転(パート構造は維持)。リングの巻き方向も逆になる
+      const sub = g(0);
+      if (!sub) return null;
+      const rev = c => (typeof c[0]?.[0] === "number") ? [...c].reverse() : c.map(rev);
+      return { type: sub.type, coordinates: rev(sub.coordinates) };
     }
     default: return null;
   }
@@ -4028,6 +4197,7 @@ export function compileQmlStyle(xmlText, baseUrl, preloadedImages = new Map(), e
   const rendererEl = doc.querySelector("renderer-v2");
   if (!rendererEl) throw new Error("QML に renderer-v2 がありません(シンボロジが含まれていません)");
   const renderer = compileRenderer(rendererEl, warnings);
+  warnEngineUnsupported(renderer, engine, warnings);
   const diagram = parseDiagram(doc.documentElement, warnings);
   // ルート <qgis labelsEnabled="0"> はラベル無効の実出力属性。
   // <labeling> 設定が残っていても描画しない(QGIS 準拠)
@@ -4182,12 +4352,23 @@ export function compileQmlStyle(xmlText, baseUrl, preloadedImages = new Map(), e
   // ValueMap の逆引き表を属性パネル等へも公開(represent_value と同じ lookup)
   if (Object.keys(valueMaps).length) fields.valueMap = valueMaps;
 
+  // エンジンが装飾を実描画(生成地物展開含む)できる場合、単色近似を前提に
+  // した汎用警告は除去する(エンジン未対応の場合のみ残る)
+  let warnList = [...warnings];
+  if (engine) {
+    const caps = QML_ENGINE_CAPS[engine] || {};
+    warnList = warnList.filter(w => {
+      const m = String(w).match(/^ラインシンボル (\w+) は一部エンジンで単色近似です$/);
+      return !(m && QML_DECOR_CAP[m[1]] && caps[QML_DECOR_CAP[m[1]]]);
+    });
+  }
+
   return {
     evaluate,
     namesFor,
     labelFor: labelFn ? withLayerVars(props => labelFn(props)) : null,
     legend,
-    warnings: [...warnings],
+    warnings: warnList,
     unsupported: !!renderer.unsupported,
     // symbollevels=1 か。true のとき evaluate() の spec.zRank に最小 pass が入る
     // (Web エンジンではレイヤ単位の完全な cross-feature 順序制御は不可能なため
@@ -4248,6 +4429,9 @@ export function compileQmlStyle(xmlText, baseUrl, preloadedImages = new Map(), e
     // is_layer_visible() を含むか。他レイヤーの登録・表示切替後に
     // スタイル/ラベルの再評価が必要になるため、エンジンはこれをゲートにする
     usesLayerVisibility: /is_layer_visible\s*\(/i.test(String(xmlText)),
+    // MarkerLine/HashLine の画面単位間隔はズーム追随再配置が必要。
+    // Cesium など座標へ焼き込むエンジンでは縮尺変化時の再適用ゲートに使う
+    screenUnitTemplated: /class="(?:MarkerLine|HashLine|HashedLine)"/i.test(String(xmlText)),
     // @map_scale/@scale DD/式 またはルール別縮尺(scalemin/maxdenom)を含むか。
     // 縮尺変化でシンボル解決が変わるため、エンジンはこれをゲートに
     // ズーム確定後の再評価を行う

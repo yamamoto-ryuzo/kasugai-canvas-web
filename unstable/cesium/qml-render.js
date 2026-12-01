@@ -344,6 +344,10 @@ function _applyQmlStyleToDataSourceInner(ds, style, { clamp = false, clampRef = 
   const dbg = window.__kascQmlDbg
     ? { ents: 0, noSpec: 0, cand: labelCandidates.size, prevT: 0, prevF: 0, prevU: 0, carryF: 0, elseHide: 0, newGfx: 0 }
     : null;
+  // invertedPolygonRenderer: 地物ごとの外枠−穴は外枠同士が重なって半透明色が
+  // 積算されるため、ループ中はリングを集約するだけに留め、ループ後に代表1
+  // エンティティへ「外枠−全地物リングの穴」の1枚マスクを設定する
+  const invPending = style.inverted ? [] : null;
   for (const entity of allEnts) {
     if (entity._kascAux) continue;
     if (dbg) dbg.ents++;
@@ -475,8 +479,13 @@ function _applyQmlStyleToDataSourceInner(ds, style, { clamp = false, clampRef = 
         }
         // 線端トリム(QML trim_distance): 基準縮尺換算のメートル値で
         // Cartesian3 位置列を弦距離切断する近似
-        const tsU = (spec.line.trimStartPx || 0) * TRIM_PX_TO_M;
-        const teU = (spec.line.trimEndPx || 0) * TRIM_PX_TO_M;
+        // templated line(MarkerLine/HashLine)の trim は renderLineDecor 内の
+        // サンプラーが元ライン基準で処理する。ここで先に切断すると二重適用になり、
+        // 特に Percentage は全長比がずれるため対象外にする
+        const decorTrims = spec.line.decor
+          && (Number(spec.line.decor.trimStartNum) || Number(spec.line.decor.trimEndNum));
+        const tsU = decorTrims ? 0 : (spec.line.trimStartPx || 0) * TRIM_PX_TO_M;
+        const teU = decorTrims ? 0 : (spec.line.trimEndPx || 0) * TRIM_PX_TO_M;
         if (tsU > 0 || teU > 0) {
           const pos0 = entity.polyline.positions?.getValue?.(t);
           if (pos0?.length >= 2) {
@@ -522,35 +531,26 @@ function _applyQmlStyleToDataSourceInner(ds, style, { clamp = false, clampRef = 
       // invertedPolygonRenderer: 地物 bbox を大きく広げた外枠 − 地物リング(穴)の
       // マスクへ差し替える(±180跨ぎの世界矩形はプリミティブ分割で壊れるため
       // データ周辺の矩形に留める)
+      if (!style.inverted && entity._qmlInvHier) {
+        // inverted 適用で差し替えた hierarchy を元地物へ復元する
+        try {
+          entity.polygon.hierarchy = new Cesium.ConstantProperty(entity._qmlInvHier);
+          entity.polygon.height = undefined;
+        } catch (_) {}
+        entity._qmlInvHier = null;
+      }
       if (style.inverted && spec.fillParts?.length) {
         try {
-          const h = entity.polygon?.hierarchy?.getValue?.(t);
+          const h = entity._qmlInvHier ?? entity.polygon?.hierarchy?.getValue?.(t);
           const parts = Array.isArray(h) ? h : (h ? [h] : []);
-          let w = Infinity, s = Infinity, e = -Infinity, n = -Infinity;
-          for (const p of parts) {
-            for (const pos of p.positions || []) {
-              const c = Cesium.Cartographic.fromCartesian(pos);
-              w = Math.min(w, c.longitude); e = Math.max(e, c.longitude);
-              s = Math.min(s, c.latitude); n = Math.max(n, c.latitude);
-            }
+          if (parts.length) {
+            entity._qmlInvHier = h;
+            entity._qmlInvSpec = spec;
+            invPending.push(entity);
           }
-          if (Number.isFinite(w)) {
-            const dw = Math.max((e - w) * 4, 0.5), dh = Math.max((n - s) * 4, 0.5);
-            const wc = w - dw, ec = e + dw, sc = s - dh, nc = n + dh;
-            const holes = parts.map(p =>
-              new Cesium.PolygonHierarchy((p.positions || p).slice().reverse()));
-            entity.polygon.hierarchy = new Cesium.ConstantProperty(
-              new Cesium.PolygonHierarchy(
-                Cesium.Cartesian3.fromRadiansArray(
-                  [wc, sc, ec, sc, ec, nc, wc, nc]), holes));
-            // GroundPrimitive は穴付きポリゴン非対応のため、
-            // height=0 指定で通常 Primitive(穴対応)へ切り替える
-            entity.polygon.height = new Cesium.ConstantProperty(0);
-            entity.polygon.perPositionHeight = new Cesium.ConstantProperty(false);
-          }
-        } catch (_) { /* マスク生成失敗時は元地物のまま */ }
+        } catch (_) { /* 収集失敗時は元地物のまま */ }
       }
-      if (spec.fillParts?.length) {
+      if (spec.fillParts?.length && !invPending?.includes(entity)) {
         entity.polygon.show = new Cesium.ConstantProperty(true);
         const { solidBase, tile, tileMeters } = fillPartsToTile(scaleFillPartsAlpha(spec.fillParts, opacity));
         if (tile) {
@@ -813,6 +813,54 @@ function _applyQmlStyleToDataSourceInner(ds, style, { clamp = false, clampRef = 
       });
     } catch (e) { /* 追加失敗時は非表示扱い */ }
   }
+  // invertedPolygonRenderer: 集約した全地物リングを穴とした外枠マスクを
+  // 代表1エンティティへ設定する(QGIS はレイヤ全体に1枚の反転マスクを引く。
+  // ±180跨ぎの世界矩形はプリミティブ分割で壊れるためデータ周辺の矩形に留める)
+  if (invPending?.length) {
+    try {
+      let w = Infinity, s = Infinity, e = -Infinity, n = -Infinity;
+      const holes = [];
+      for (const ent of invPending) {
+        const h = ent._qmlInvHier;
+        const parts = Array.isArray(h) ? h : (h ? [h] : []);
+        for (const p of parts) {
+          const ring = p.positions || p;
+          if (ring?.length) holes.push(new Cesium.PolygonHierarchy(ring.slice().reverse()));
+          for (const pos of ring || []) {
+            const c = Cesium.Cartographic.fromCartesian(pos);
+            w = Math.min(w, c.longitude); e = Math.max(e, c.longitude);
+            s = Math.min(s, c.latitude); n = Math.max(n, c.latitude);
+          }
+        }
+      }
+      const carrier = invPending[0];
+      if (Number.isFinite(w) && carrier) {
+        const dw = Math.max((e - w) * 4, 0.5), dh = Math.max((n - s) * 4, 0.5);
+        carrier.polygon.hierarchy = new Cesium.ConstantProperty(
+          new Cesium.PolygonHierarchy(
+            Cesium.Cartesian3.fromRadiansArray(
+              [w - dw, s - dh, e + dw, s - dh, e + dw, n + dh, w - dw, n + dh]), holes));
+        // GroundPrimitive は穴付きポリゴン非対応のため高さ指定で通常
+        // Primitive(穴対応)へ切り替える。高さ0だと楕円体表面と同面になり
+        // depthTestAgainstTerrain で深度競合して非表示になるため、
+        // カメラ高度に比例して僅かに浮かせる
+        carrier.polygon.height = new Cesium.CallbackProperty(
+          () => Math.max((window._viewer?.scene?.camera?.positionCartographic?.height || 0) * 0.01, 1), false);
+        carrier.polygon.perPositionHeight = new Cesium.ConstantProperty(false);
+        carrier.polygon.show = new Cesium.ConstantProperty(true);
+        const spec = carrier._qmlInvSpec;
+        const { solidBase, tile, tileMeters } = fillPartsToTile(scaleFillPartsAlpha(spec.fillParts, opacity));
+        if (tile) {
+          const repeat = computeFillRepeat(carrier, t, tileMeters);
+          carrier.polygon.material = new Cesium.ImageMaterialProperty({ image: tile, repeat, transparent: true });
+        } else if (solidBase) {
+          carrier.polygon.material = new Cesium.ColorMaterialProperty(toCesiumColor(solidBase));
+        }
+        if (spec.scale) carrier.polygon.distanceDisplayCondition = new Cesium.ConstantProperty(
+          new Cesium.DistanceDisplayCondition(spec.scale.near, spec.scale.far));
+      }
+    } catch (_) { /* マスク生成失敗時は元地物のまま */ }
+  }
   // declutter 用にラベル spec を退避
   ds._qmlLabels = [...labelCandidates.values()];
   if (dbg) (window.__kascQmlDbg.applies ||= []).push(dbg);
@@ -1048,13 +1096,35 @@ function markerlineDecorSamples3D(pos, decor, partIdx = 0) {
   const MAX = 500;
   const out = [];
   if (!pos || pos.length < 2) return out;
+  // QGIS の MM/Pixel/Point 系は画面単位。カメラ距離から現在地点の
+  // m/px を推定し、ズームで間隔が変わらないようにする(未取得時は従来の
+  // 1:1万基準へフォールバック)。再サンプリングは縮尺変化時の再適用が担う。
+  const mpp = metersPerPixelAt(pos[Math.floor(pos.length / 2)]) || LABEL_M_PER_PX;
+  const screenPxToM = v => v * mpp;
+  // QGIS 4.2+: trim_distance_start/end は templated line の配置にも効く。
+  // Percentage は元ライン全長比、MapUnit/MetersInMapUnits はメートル近似、
+  // 絵単位は px→m の既存規約で切断する。
+  const ts0 = Number(decor.trimStartNum) || 0, te0 = Number(decor.trimEndNum) || 0;
+  if (ts0 || te0) {
+    let total0 = 0;
+    for (let i = 1; i < pos.length; i++) total0 += Cesium.Cartesian3.distance(pos[i - 1], pos[i]);
+    const conv = (v, unit) => {
+      const u = String(unit || "MM");
+      if (u === "Percentage") return total0 * v / 100;
+      if (u === "MetersInMapUnits" || u === "RenderMetersInMapUnits") return v;
+      if (u === "MapUnit") return v * 111319.9;
+      return screenPxToM(sizeToPx(v, u) || 0);
+    };
+    pos = trimCartesianPositions(pos, conv(ts0, decor.trimStartUnit), conv(te0, decor.trimEndUnit));
+    if (!pos || pos.length < 2) return out;
+  }
   // blank_segments_unit → メートル距離 変換(MapUnit=4326度を m 概算換算、
   // 絵単位は px→m の既存 LABEL_M_PER_PX 規約、MetersInMapUnits=生値)
   const blankConv = v => {
     const u = String(decor.blankSegmentsUnit || "MM");
     if (u === "MetersInMapUnits" || u === "RenderMetersInMapUnits") return v;
     if (u === "MapUnit") return v * 111319.9;
-    return (sizeToPx(v, u) || 0) * LABEL_M_PER_PX;
+    return screenPxToM(sizeToPx(v, u) || 0);
   };
   const blank = blankCheckForPart(decor, partIdx, blankConv);
   const ll = pos.map(p => Cesium.Cartographic.fromCartesian(p));
@@ -1096,8 +1166,8 @@ function markerlineDecorSamples3D(pos, decor, partIdx = 0) {
   };
   const flags = new Set(String(decor.placement || "interval").split(/[|,\s]+/).filter(Boolean));
   if (!flags.size) flags.add("interval");
-  const off = (decor.offsetAlongPx || 0) * LABEL_M_PER_PX;
-  const avg = (decor.avgAnglePx || 0) * LABEL_M_PER_PX;
+  const off = screenPxToM(decor.offsetAlongPx || 0);
+  const avg = screenPxToM(decor.avgAnglePx || 0);
   const n = pos.length;
   const isRing = n > 2 && eq(0, n - 1);
   const windowAngle = d => avg > 0 ? (() => {
@@ -1107,7 +1177,7 @@ function markerlineDecorSamples3D(pos, decor, partIdx = 0) {
     return Math.atan2(cb.longitude - ca.longitude, cb.latitude - ca.latitude);
   })() : undefined;
   if (flags.has("interval")) {
-    const step = Math.max((decor.intervalPx || 30), 5) * LABEL_M_PER_PX;
+    const step = Math.max(screenPxToM(decor.intervalPx || 30), 1e-6);
     let d = off;
     if (isRing && total > 0 && off !== 0) d = ((off % total) + total) % total;
     for (; d <= total && out.length < MAX; d += step) {
@@ -1160,8 +1230,10 @@ function markerlineDecorSamples3D(pos, decor, partIdx = 0) {
 // 画面上方向(線分方位 rad)から hash_angle 度の刻みを地図上に作る
 function offsetPos(pos, azimuthRad, distM) {
   const c = Cesium.Cartographic.fromCartesian(pos);
-  const dLon = (distM * Math.sin(azimuthRad)) / (111320 * Math.cos(c.latitude));
-  const dLat = (distM * Math.cos(azimuthRad)) / 110540;
+  // 111320/110540 はメートル/度。Cartographic はラジアンなので度へ換算後に
+  // ラジアンへ戻す(戻さないと約57.3倍の偏移になる)
+  const dLon = Cesium.Math.toRadians((distM * Math.sin(azimuthRad)) / (111320 * Math.cos(c.latitude)));
+  const dLat = Cesium.Math.toRadians((distM * Math.cos(azimuthRad)) / 110540);
   return Cesium.Cartesian3.fromRadians(c.longitude + dLon, c.latitude + dLat, c.height);
 }
 
@@ -1179,6 +1251,9 @@ function renderInterpolatedLine(entity, decor, t, { addAux, clamp, opacity }) {
   const N = Math.min(32, Math.max(8, Math.round(total / 500)));
   // color_ramp_shader(items/stops)があればそちら優先、無ければ c1→c2 線形
   const lerpC = f => interpolatedColorAt(decor, f);
+  // w1/w2 未指定(Lineburst 等)でも NaN 幅で消えないようフォールバック
+  const w1 = Number.isFinite(decor.w1) ? decor.w1 : 1;
+  const w2 = Number.isFinite(decor.w2) ? decor.w2 : w1;
   const clampToGround = entity.polyline.clampToGround?.getValue?.(t) ?? clamp;
   const arcType = entity.polyline.arcType?.getValue?.(t) ?? Cesium.ArcType.GEODESIC;
   let prev = pos[0];
@@ -1192,7 +1267,7 @@ function renderInterpolatedLine(entity, decor, t, { addAux, clamp, opacity }) {
     addAux({
       polyline: {
         positions: [prev, pt],
-        width: new Cesium.ConstantProperty(decor.w1 + (decor.w2 - decor.w1) * f0),
+        width: new Cesium.ConstantProperty(w1 + (w2 - w1) * f0),
         material: new Cesium.ColorMaterialProperty(toCesiumColor(mulAlpha(lerpC(f0), opacity))),
         clampToGround,
         arcType,
@@ -1319,12 +1394,26 @@ function renderLineDecor(entity, decor, t, { addAux, clamp, opacity, partIdx = 0
       if (decor.rotateMarker !== false && s.angle !== undefined) bb.billboard.rotation = -(s.angle - Math.PI / 2);
       addAux(bb);
     }
+    // QGIS 4.2+: ExtraItems はレイヤCRS(4326)の絶対座標と明示角で追加描画
+    if (decor.extraItems?.length) {
+      const h0 = Cesium.Cartographic.fromCartesian(pos[0]).height || 0;
+      for (const it of decor.extraItems) {
+        addAux({
+          position: Cesium.Cartesian3.fromDegrees(it.x, it.y, h0),
+          billboard: { image: cv,
+            verticalOrigin: Cesium.VerticalOrigin.CENTER,
+            horizontalOrigin: Cesium.HorizontalOrigin.CENTER,
+            rotation: -(it.angle * Math.PI / 180) },
+        });
+      }
+    }
   } else if (decor.kind === "hashline" && decor.tick) {
     entity.polyline.show = new Cesium.ConstantProperty(false);
     const tick = decor.tick;
-    const half = (tick.lengthPx || 4) * LABEL_M_PER_PX / 2;
+    const half = (metersPerPixelAt(pos[Math.floor(pos.length / 2)]) || LABEL_M_PER_PX) * (tick.lengthPx || 4) / 2;
     const tickAng = (tick.angleDeg ?? 90) * Math.PI / 180;
-    for (const s of samplePolylinePositions(entity, t, Math.max(decor.intervalPx || 10, 3) * LABEL_M_PER_PX)) {
+    // placement/blank_segments/trim(QGIS 4.2+)を含む共通サンプラーを使う
+    for (const s of markerlineDecorSamples3D(pos, decor, partIdx)) {
       const a = s.angle + tickAng - Math.PI / 2;
       // 刻みごとに独立した polyline を作る(繋げるとジグザグになる)。
       // GroundPolyline は arcType GEODESIC のみ対応するため指定しない
@@ -1336,6 +1425,23 @@ function renderLineDecor(entity, decor, t, { addAux, clamp, opacity, partIdx = 0
           clampToGround: new Cesium.ConstantProperty(clamp),
         },
       });
+    }
+    // QGIS 4.2+: ExtraItems。角度はレイヤCRS/画面の x 軸基準 degree、
+    // hash_angle を加算してから北基準方位へ変換する(±両側なので向き反転は無差別)
+    if (decor.extraItems?.length) {
+      const h0 = Cesium.Cartographic.fromCartesian(pos[0]).height || 0;
+      for (const it of decor.extraItems) {
+        const p = Cesium.Cartesian3.fromDegrees(it.x, it.y, h0);
+        const a = Math.PI / 2 - ((it.angle + (tick.angleDeg ?? 90)) * Math.PI / 180);
+        addAux({
+          polyline: {
+            positions: [offsetPos(p, a, -half), offsetPos(p, a, half)],
+            width: new Cesium.ConstantProperty(Math.max(tick.widthPx || 1, 0.5)),
+            material: new Cesium.ColorMaterialProperty(toCesiumColor(mulAlpha(tick.color, opacity))),
+            clampToGround: new Cesium.ConstantProperty(clamp),
+          },
+        });
+      }
     }
   } else if (decor.kind === "arrowline") {
     entity.polyline.show = new Cesium.ConstantProperty(false);
@@ -1597,7 +1703,25 @@ export function installLabelDeclutter(scene, getSources) {
 let _muInstalled = false;
 let _muTimer = null;
 let _muLast = 0;
+let _muScene = null;
+// 現在のカメラ/画布から、指定地点での 1px あたりメートルを推定する。
+// MarkerLine/HashLine の QGIS 画面単位配置をズーム追随させるために使う。
+function metersPerPixelAt(pos) {
+  try {
+    const scene = _muScene;
+    const canvas = scene?.canvas;
+    const frustum = scene?.camera?.frustum;
+    const camPos = scene?.camera?.positionWC || scene?.camera?.position;
+    if (!(canvas && camPos && pos && frustum && frustum.fovy !== undefined)) return 0;
+    const h = canvas.clientHeight || canvas.height || 1;
+    const tan = Math.tan(frustum.fovy / 2);
+    if (!(tan > 0)) return 0;
+    const d = Math.max(Cesium.Cartesian3.distance(camPos, pos), 1);
+    return (2 * d * tan) / h;
+  } catch (_) { return 0; }
+}
 export function installMapUnitScaler(scene, getSources) {
+  if (scene) _muScene = scene;
   if (_muInstalled || !scene) return;
   _muInstalled = true;
   const update = () => {
