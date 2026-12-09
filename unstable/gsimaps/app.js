@@ -31,7 +31,7 @@ import { loadVectorItem, isViewportQueryItem } from "../shared/vector-load.js";
 import { diagnoseHubLayerError } from "../shared/hub-diag.js";
 import { createMinimap } from "../shared/minimap.js";
 import { initGeoTools2d, makeLeafletOverlay } from "../shared/geo-tools-2d.js";
-import { qmlLegendSwatchDataUrl, defaultVectorLegendSpec, specToStyle, loadCompiledQml, installExprFeatureResolver, installLayerVisibilityResolver, setMapScaleGetter, qmlLabelElement, resToZoom, qmlExpandGeneratedFeatures, applyInvertedMaskGeojson } from "../shared/qml-2d.js";
+import { qmlLegendSwatchDataUrl, defaultVectorLegendSpec, specToStyle, loadCompiledQml, installExprFeatureResolver, installLayerVisibilityResolver, setMapScaleGetter, qmlLabelElement, resToZoom, qmlExpandGeneratedFeatures, applyInvertedMaskGeojson, qmlSpecHasVisual } from "../shared/qml-2d.js";
 import { renderLayerLegendPicker } from "../shared/legend-tab.js";
 import { createAttrWidget, attrEntriesFromProps, renderAttrContent } from "../shared/attr-widget.js";
 import { createPlayerApi } from "../shared/player-api.js";
@@ -203,6 +203,22 @@ setMapScaleGetter(() => {
   const res = 156543.03392 * Math.cos((gmap.getCenter()?.lat || 0) * Math.PI / 180) / Math.pow(2, gmap.getZoom());
   return res / 0.00028;
 });
+function currentMetersPerPx() {
+  // globe 表示中は iframe 内 Cesium カメラの実 m/px を使う(gmap の zoom は
+  // globe カメラと連動しないため 2D 式では追随できない)
+  if (globeMode) {
+    try {
+      const { viewer } = globeApis();
+      const h = Math.max(viewer?.camera?.positionCartographic?.height || 0, 0);
+      const fov = viewer?.camera?.frustum?.fov || Math.PI / 3;
+      const px = viewer?.canvas?.clientHeight || 0;
+      if (h > 0 && px > 0) return 2 * h * Math.tan(fov / 2) / px;
+    } catch (_) {}
+    return undefined;
+  }
+  if (!gmap?.getZoom) return undefined;
+  return 156543.03392 * Math.cos((gmap.getCenter()?.lat || 0) * Math.PI / 180) / Math.pow(2, gmap.getZoom());
+}
 let baseEntries = [];    // {item, gsiId|null, tileLayer|null}
 let baseHidden = false;
 let baseTransparent = false; // 「ベースマップ透明」選択中(または .kasc の base: | transparent)
@@ -502,6 +518,8 @@ function wireGlobeHandlers(viewer, C) {
     }, C.ScreenSpaceEventType.LEFT_CLICK);
   } catch (_) { /* クリック配線失敗は表示自体を妨げない */ }
   try { viewer.camera.moveEnd.addEventListener(scheduleViewportReload); } catch (_) {}
+  // pointDisplacement: globe カメラのズーム変化でもリング構成を再計算する
+  try { viewer.camera.moveEnd.addEventListener(scheduleDisplacementRemount); } catch (_) {}
   // QGIS ライブ連携: Globe カメラ停止も QGIS 側へ逆通知(#62)
   try { viewer.camera.moveEnd.addEventListener(() => liveNotifyCamera()); } catch (_) {}
 }
@@ -706,12 +724,33 @@ const minimap = createMinimap({
   flyTo: ({ lng, lat }) => { if (gmap) gmap.setView([lat, lng], gmap.getZoom()); },
 });
 
+// pointDisplacement のズーム連動: QGIS は縮尺ごとにグルーピング/リング半径を
+// 再計算するため、実 m/px が変化していたら対象エントリを reinjectEntry で
+// 作り直す(再注入は qmlDrawFeatures → qmlExpandGeneratedFeatures で冪等)
+let _dispRemountTimer = null;
+function scheduleDisplacementRemount() {
+  clearTimeout(_dispRemountTimer);
+  _dispRemountTimer = setTimeout(() => {
+    for (const e of layerEntries) {
+      const item = e.item;
+      if (item?._qml?.cluster?.kind !== "displacement") continue;
+      if (!e.sakuzu && !e._globeDs && !e._globeImagery) continue;
+      const mpp = currentMetersPerPx();
+      const prev = item._qmlDispMpp || 0;
+      if (mpp > 0 && prev > 0 && Math.abs(mpp / prev - 1) < 0.01) continue;
+      void reinjectEntry(e).then(() => { if (!e.unsupported) applyEntryVisibility(e); });
+    }
+  }, 150);
+}
+
 // 新しい iframe 地図へのイベント配線(reboot 時にも呼ぶ)
 function wireMapEvents() {
   bindViewSync();
   gmap?.on("moveend", scheduleViewportReload);
   // 縮尺表示(minScale=/maxScale=)指定レイヤーはズームに応じて出し分ける
   gmap?.on("zoomend", () => { for (const e of layerEntries) applyEntryVisibility(e); });
+  // pointDisplacement: ズームごとに現在縮尺でリング構成を再計算する
+  gmap?.on("zoomend", scheduleDisplacementRemount);
   if (gmap && toolOverlayBoundMap !== gmap) {
     toolOverlayBoundMap = gmap;
     const w = frame.contentWindow;
@@ -782,6 +821,18 @@ function styledFeature(item, feature) {
   if (item._qml) {
     try {
       const spec = feature.__qmlSpec || item._qml.evaluate(props);
+      // 可視シンボル無し(MaskMarker/embeddedSymbol/無一致ルール/linref の
+      // ラベル専用標点)は sakuzu の既定色へ落とさず透明化する。
+      // 地物自体は残して permanent tooltip(里程標)だけ描けるようにする
+      if (!qmlSpecHasVisual(spec)) {
+        if (/Point/.test(gt)) {
+          props._markerType = "CircleMarker";
+          props._radius = 0; props._opacity = 0; props._fillOpacity = 0; props._weight = 0;
+        } else {
+          props._opacity = 0; props._weight = 0; props._fill = false; props._fillOpacity = 0;
+        }
+        return { ...feature, properties: props };
+      }
       // 装飾レイヤは基線を描かない(QGIS 準拠)。生成地物が装飾を担い、
       // 下位に実線レイヤがあればそのスタイルを使う
       let effSpec = spec;
@@ -817,11 +868,21 @@ function styledFeature(item, feature) {
           // (styleGlobeEntity は _opacity を α 上書きに使う)
           props._weight = s.stroke ? (s.strokeWidth ?? 1.5) : 0;
           props._opacity = s.stroke ? cssColorAlpha(s.stroke) : 0;
+          if (s.join) props._lineJoin = s.join;
+          if (s.cap) props._lineCap = s.cap;
           if (/Polygon/.test(gt)) {
             // QML で塗り無し(brush=none)は青フォールバックせず非表示。
             // s.fill は α 込み rgba() → _fillOpacity は α を別渡しする
-            props._fill = !!s.fill;
-            if (s.fill) {
+            const randomOnlyFill = effSpec.fillParts?.some(pt => pt.pointPattern?.random)
+              && !effSpec.fillParts?.some(pt => pt.solid);
+            // LinePatternFill/斜線 hatch は生成線地物(qmlDrawFeatures の
+            // linePattern 展開)が本体表現。代表色で面を塗ると斜線が埋もれる
+            // ため、ハッチ系のみの塗りでは多角形の面塗りを抑える(QGIS 準拠)
+            const hatchOnlyFill = !!effSpec.fillParts?.length
+              && !effSpec.fillParts.some(pt => pt.solid)
+              && effSpec.fillParts.every(pt => pt?.linePattern || pt?.hatch);
+            props._fill = !!s.fill && !randomOnlyFill && !hatchOnlyFill;
+            if (props._fill) {
               // _fillOpacity を最終 α として渡し _fillColor は不透明化
               // (2D sakuzu の乗算適用・Globe の withA 置換の両方で α が一致)
               props._fillColor = s.fill.replace(/^rgba\(([^,]+),([^,]+),([^,]+),[^)]+\)$/, "rgb($1,$2,$3)");
@@ -957,9 +1018,12 @@ function qmlDrawFeatures(item, geojson) {
           : f)
       : feats.slice() };
     if (item._qml.inverted) applyInvertedMaskGeojson(draw);
+    const mpp = currentMetersPerPx();
     qmlExpandGeneratedFeatures(draw, item._qml, {
       decor: { markerline: true, hashline: true, arrow: true, linref: true, interpolated: true },
-      displacement: true });
+      displacement: true, metersPerPx: mpp, linePattern: true });
+    // pointDisplacement ズーム連動の比較基準(再注入要否の判定に使う)
+    item._qmlDispMpp = mpp;
     feats = draw.features;
   } catch (_) {}
   return feats;
@@ -1015,7 +1079,14 @@ function injectSakuzuLayer(item, geojson) {
             lrt.textContent = String(_p.__kasc_lrt);
             lrt.style.cssText = "color:#000;background:rgba(255,255,255,.55);font-size:10px;padding:0 2px";
             if (_p.__kasc_lrr) lrt.style.transform = `rotate(${_p.__kasc_lrr}deg)`;
-            l.bindTooltip(lrt, { permanent: true, direction: "center", className: "kasc-label", interactive: false });
+            // QGIS はラベルを標点マーカーの右隣へ置く。center 配置のラベル箱は
+            // 標点を覆いマーカーが見えなくなるため、マーカー半径 + label_offset
+            // 分だけ右へずらす(__kasc_lro = label_offset の px 値)
+            const mPx = l.feature?.__qmlSpec?.markers?.[0]?.sizePx
+              ?? l.feature?.__qmlSpec?.markers?.[0]?.imgSizePx ?? 8;
+            const [lrx, lry] = String(_p.__kasc_lro ?? "0,0").split(",").map(Number);
+            l.bindTooltip(lrt, { permanent: true, direction: "right", className: "kasc-label", interactive: false,
+              offset: [Math.round(mPx / 2 + 2 + (lrx || 0)), Math.round(lry || 0)] });
             return;
           }
           const el = qmlLabelElement(item._qml, _p);
