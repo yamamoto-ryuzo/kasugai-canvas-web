@@ -259,29 +259,36 @@ export async function readFlatGeobufMeta(url, opts = null) {
 // 手書き .kasc 向け
 const _fgbQmlSidecarCache = new Map();
 export async function probeQmlSidecar(item) {
-  if (!item || item._fgbQmlSidecarDone) return null;
-  item._fgbQmlSidecarDone = true;
+  if (!item) return null;
   if (!["flatgeobuf", "fgb", "geoparquet", "parquet"].includes(item.type)) return null;
   if (item.styleUrl || item.opts?.style) return null;
   const url = String(item.url || "");
-  let result = _fgbQmlSidecarCache.get(url);
-  if (result === undefined) {
-    result = null;
-    const m = url.replace(/[?#].*$/, "").match(/^(.*)\.(?:fgb|flatgeobuf|parquet|geoparquet)$/i);
-    if (m) {
-      const qmlUrl = `${m[1]}.qml`;
-      try {
-        const res = await fetch(qmlUrl);
-        if (res.ok) {
-          const text = await res.text();
-          // SPA fallback 等で index.html が返るケースを除外(QML は <qgis> または
-          // <maplayer> を必ず持つ)
-          if (/<\s*(qgis|maplayer)[\s>]/i.test(text.slice(0, 4096))) result = qmlUrl;
-        }
-      } catch { /* 探査失敗は未検出と同じ */ }
-    }
-    _fgbQmlSidecarCache.set(url, result);
+  // キャッシュは probe の Promise を保持する。結果値を直接保持すると、
+  // 先行の探査が飛行中に来た呼び出しが未確定の null を受け取り、
+  // サイドカーがあるのにスタイル無しで描画される競合が起きる
+  // (prefetch と描画ループの並走で実際に発生し得る)
+  let promise = _fgbQmlSidecarCache.get(url);
+  if (promise === undefined) {
+    promise = (async () => {
+      let result = null;
+      const m = url.replace(/[?#].*$/, "").match(/^(.*)\.(?:fgb|flatgeobuf|parquet|geoparquet)$/i);
+      if (m) {
+        const qmlUrl = `${m[1]}.qml`;
+        try {
+          const res = await fetch(qmlUrl);
+          if (res.ok) {
+            const text = await res.text();
+            // SPA fallback 等で index.html が返るケースを除外(QML は <qgis> または
+            // <maplayer> を必ず持つ)
+            if (/<\s*(qgis|maplayer)[\s>]/i.test(text.slice(0, 4096))) result = qmlUrl;
+          }
+        } catch { /* 探査失敗は未検出と同じ */ }
+      }
+      return result;
+    })();
+    _fgbQmlSidecarCache.set(url, promise);
   }
+  const result = await promise;
   if (result) {
     item.styleUrl = result;
     if (item.opts && typeof item.opts === "object") item.opts.style = result;
@@ -1581,22 +1588,35 @@ function toKascLoaderItem(item, baseUrl, bounds) {
 // ロード経路に乗せ、SLD は sld-style.js のサブセットパーサで処理する。
 // style= 明示指定が無い場合にだけ呼ばれる前提(外部優先)
 export async function compileEmbeddedStyle(loaded, baseUrl, engine = null) {
+  // 埋め込みスタイル由来の警告も console へ出す(2D 系エンジンはエンジン側で
+  // warnings を出力しないため、Cesium の GPKG 警告と同じ役割をここで担う)
+  const warnEmb = async (style, kind) => {
+    if (!style?.warnings?.length) return;
+    const { warnQmlStyleToConsole } = await import("./qml-style.js");
+    warnQmlStyleToConsole(`${engine || ""}|emb-${kind}|${baseUrl}`, style, `${kind} ${baseUrl}`);
+  };
   if (loaded?.qml) {
     const { loadQmlStyle } = await import("./qml-style.js");
     // baseUrl は埋め込み QML 内の相対リソース解決基準として使う
-    return loadQmlStyle(baseUrl, async () => loaded.qml, engine);
+    const style = await loadQmlStyle(baseUrl, async () => loaded.qml, engine);
+    await warnEmb(style, "GPKG 埋め込みスタイル");
+    return style;
   }
   if (loaded?.sld) {
     const { compileSldStyle } = await import("./sld-style.js");
-    return compileSldStyle(loaded.sld, baseUrl, engine, loaded.symbolImages || null);
+    const style = compileSldStyle(loaded.sld, baseUrl, engine, loaded.symbolImages || null);
+    await warnEmb(style, "GPKG 埋め込みSLDスタイル");
+    return style;
   }
   if (loaded?.mbstyle) {
     // OGC 24-050 Portrayal(gpkgext_stylesheets format=mbstyle)の
     // サブセット変換。maplibre はネイティブ適用のため本経路は
     // openlayers/leaflet/navara/cesium 等の非 maplibre エンジン向け
     const { compileMbstyle } = await import("./mbstyle-style.js");
-    return compileMbstyle(loaded.mbstyle, baseUrl, engine,
+    const style = await compileMbstyle(loaded.mbstyle, baseUrl, engine,
       loaded.mbstyleSymbols || null, loaded.mbstyleFonts || null);
+    await warnEmb(style, "GPKG Portrayal(mbstyle)");
+    return style;
   }
   return null;
 }

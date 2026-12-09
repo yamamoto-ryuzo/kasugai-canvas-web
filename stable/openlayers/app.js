@@ -63,6 +63,7 @@ import MultiPoint from "https://cdn.jsdelivr.net/npm/ol@10.11.0/geom/MultiPoint.
 import MultiLineString from "https://cdn.jsdelivr.net/npm/ol@10.11.0/geom/MultiLineString.js";
 import LineString from "https://cdn.jsdelivr.net/npm/ol@10.11.0/geom/LineString.js";
 import Polygon from "https://cdn.jsdelivr.net/npm/ol@10.11.0/geom/Polygon.js";
+import MultiPolygon from "https://cdn.jsdelivr.net/npm/ol@10.11.0/geom/MultiPolygon.js";
 import { loadCompiledQml, olQmlStyleFunction, compiledScaleToResRange, installLayerVisibilityResolver, installExprFeatureResolver, setMapScaleGetter, qmlExpandGeneratedFeatures } from "../shared/qml-2d.js";
 import { renderLayerLegendPicker } from "../shared/legend-tab.js";
 import { createPanelHost, attachPanelApi } from "../shared/plugin-panels.js";
@@ -483,12 +484,35 @@ function entryVectorSource(entry) {
   return src?.addFeatures ? src : null;
 }
 
+// 現在ビューの実 m/px(EPSG:3857 resolution × cos(緯度))。
+// pointDisplacement のグルーピング/リング半径はこの値で度換算される
+function olCurrentMpp() {
+  const res = map.getView().getResolution() || 0;
+  const lat = map.getView().getCenter() ? toLonLat(map.getView().getCenter())[1] : 0;
+  return res * Math.max(Math.cos(lat * Math.PI / 180), 0.01);
+}
+
+// GeometryGenerator/pointDisplacement 等の生成地物を描画用 geojson へ展開する。
+// draw は item._qmlDrawGeojson へ保持し、ズーム再計算(moveend)・where= 変更時の
+// refill で共用する。metersPerPx は現在ビューから都度求める
+function expandItemQmlDraw(item, draw) {
+  if (!item?._qml || !draw?.features?.length) return;
+  const mpp = olCurrentMpp();
+  qmlExpandGeneratedFeatures(draw, item._qml, { centroid: false, displacement: true, metersPerPx: mpp, decor: { extraItems: true } });
+  item._qmlDrawGeojson = draw;
+  item._qmlDispMpp = mpp;
+}
+
 // where= 変更等で保持済み _geojson から描画ソースを再充填する(再取得なし)
 function refillEntrySource(entry) {
   const src = entryVectorSource(entry);
   if (!src || !entry.item._geojson) return;
+  const draw = clientWhereGeojson(entry.item, entry.item._geojson);
+  // pointDisplacement は座標を焼く生成処理のため refill でも再展開しないと
+  // 変位・生成物が消える(冪等のため再展開してよい)
+  if (entry.item._qml) { try { expandItemQmlDraw(entry.item, draw); } catch (_) {} }
   src.clear();
-  src.addFeatures(new GeoJSON().readFeatures(clientWhereGeojson(entry.item, entry.item._geojson),
+  src.addFeatures(new GeoJSON().readFeatures(draw,
     { featureProjection: "EPSG:3857", dataProjection: "EPSG:4326" }));
   syncDeckLayers(); // ドレープコピーのデータ更新
 }
@@ -601,16 +625,16 @@ async function buildLayer(item, baseUrl, preloaded) {
         // __kasc_gspec(合成 spec)は properties 経由で olQmlStyleFunction が拾う。
         // centroid は olQmlStyleFunction 内で OL ジオメトリ経路があるため展開しない
         try {
-          const _nGen = drawGeojson.features?.length || 0;
-          qmlExpandGeneratedFeatures(drawGeojson, compiled, { centroid: false, displacement: true, decor: { extraItems: true } });
-          const _gen = (drawGeojson.features || []).slice(_nGen);
-          if (_gen.length) {
-            vectorSource.addFeatures(new GeoJSON().readFeatures(
-              { type: "FeatureCollection", features: _gen },
-              { featureProjection: "EPSG:3857", dataProjection: "EPSG:4326" }));
-          }
+          expandItemQmlDraw(item, drawGeojson);
+          // pointDisplacement は既存地物の座標そのものを変位させる。初期 features は
+          // 変位前に readFeatures 済みなので、展開後は全地物を読み直して反映する
+          vectorSource.clear();
+          vectorSource.addFeatures(new GeoJSON().readFeatures(drawGeojson, {
+            featureProjection: "EPSG:3857", dataProjection: "EPSG:4326" }));
+
         } catch (_) { /* GG 展開失敗は元地物のみ */ }
-        const base = olQmlStyleFunction(compiled, { Style, Fill, Stroke, Circle: CircleStyle, Icon, Text, Point, MultiPoint, MultiLineString, LineString, Polygon });
+        const base = olQmlStyleFunction(compiled, { Style, Fill, Stroke, Circle: CircleStyle, Icon, Text, Point, MultiPoint, MultiLineString, LineString, Polygon, MultiPolygon },
+          () => ({ center: map.getView().getCenter(), resolution: map.getView().getResolution(), size: map.getSize() }));
         // 凡例シンボル単位の表示切替: 先頭シンボル名が hidden 集合にある地物は描画しない
         qmlStyleFn = (f, res) => {
           const names = compiled.namesFor?.(f.getProperties() || {});
@@ -619,7 +643,7 @@ async function buildLayer(item, baseUrl, preloaded) {
         };
       } catch (e) { console.warn("QML 適用失敗:", item.opts.style, e); }
     }
-    const wantCluster = hasPoints && (kascOptOn(item.opts?.cluster) || compiled?.cluster?.kind === "cluster");
+    const wantCluster = hasPoints && (compiled?.cluster ? compiled.cluster.kind === "cluster" : kascOptOn(item.opts?.cluster));
     const wantHeat = hasPoints && (kascOptOn(item.opts?.heat ?? item.opts?.heatmap) || !!compiled?.heatmap);
     const layer = wantHeat
       ? new HeatmapLayer({
@@ -640,11 +664,33 @@ async function buildLayer(item, baseUrl, preloaded) {
         });
     const env = geojsonExtent(geojson);
     if (env) layer.set("kascEnv", env);
-    // クラスタスタイル: 複数地物は件数バッジ、単体は素のスタイル関数へ委譲する
+    // クラスタスタイル: 複数地物は件数バッジ、単体は素のスタイル関数へ委譲する。
+    // QML pointCluster の centerSymbol は shared/qml-style.js の badgeCanvas(count)
+    // で @cluster_size 込み canvas へ変換済みなので、ここでは中心アンカーと
+    // 1:1 スケールだけを保証してそのまま貼る(件数階調の固定色へ置き換えない)
+    const qmlBadgeStyles = new Map();
     const clusterStyleFn = baseFn => feature => {
       const inner = feature.get("features");
       if (inner && inner.length > 1) {
         const n = inner.length;
+        const badge = compiled?.badgeCanvas ? compiled.badgeCanvas(n) : null;
+        if (badge) {
+          let st = qmlBadgeStyles.get(n);
+          if (!st) {
+            st = new Style({
+              image: new Icon({
+                img: badge,
+                anchor: [0.5, 0.5],
+                anchorXUnits: "fraction",
+                anchorYUnits: "fraction",
+                scale: 1,
+              }),
+              zIndex: 1000,
+            });
+            qmlBadgeStyles.set(n, st);
+          }
+          return st;
+        }
         const color = n < 10 ? "#3a7bd5" : n < 100 ? "#e67e22" : "#c0392b";
         return new Style({
           image: new CircleStyle({
@@ -2043,7 +2089,10 @@ function requeryViewportLayers(entries) {
     loadVectorItem(entry.item, lastBaseUrl, bounds).then(({ geojson }) => {
       const source = entryVectorSource(entry);
       if (!source?.clear || !source.addFeatures) return;
-      const feats = fmt.readFeatures(clientWhereGeojson(entry.item, geojson), { featureProjection: "EPSG:3857", dataProjection: "EPSG:4326" });
+      const draw = clientWhereGeojson(entry.item, geojson);
+      // pointDisplacement 等の生成地物も再クエリ後へ維持する(初回ロードと同じ展開)
+      if (entry.item._qml) { try { expandItemQmlDraw(entry.item, draw); } catch (_) {} }
+      const feats = fmt.readFeatures(draw, { featureProjection: "EPSG:3857", dataProjection: "EPSG:4326" });
       source.clear();
       source.addFeatures(feats);
       entry.item._geojson = geojson;
@@ -2153,6 +2202,29 @@ map.on("moveend", () => {
   if (z === deckCoverZoom) return;
   deckCoverZoom = z;
   invalidateDeckTerrainCovers(deckInst);
+});
+
+// pointDisplacement のズーム連動: QGIS は縮尺ごとにグルーピング/リング半径を
+// 再計算するため、実 m/px が 1% 超変化していたら保持済み draw geojson を
+// 現在縮尺で再展開して描画ソースを読み直す(展開は冪等)
+map.on("moveend", () => {
+  for (const entry of layerEntries) {
+    const item = entry.item;
+    if (item?._qml?.cluster?.kind !== "displacement" || !item._qmlDrawGeojson) continue;
+    try {
+      const mpp = olCurrentMpp();
+      const prev = item._qmlDispMpp || 0;
+      if (prev > 0 && Math.abs(mpp / prev - 1) < 0.01) continue;
+      item._qmlDispMpp = mpp;
+      qmlExpandGeneratedFeatures(item._qmlDrawGeojson, item._qml,
+        { centroid: false, displacement: true, metersPerPx: mpp, decor: { extraItems: true } });
+      const src = entryVectorSource(entry);
+      if (!src?.clear || !src.addFeatures) continue;
+      src.clear();
+      src.addFeatures(new GeoJSON().readFeatures(item._qmlDrawGeojson,
+        { featureProjection: "EPSG:3857", dataProjection: "EPSG:4326" }));
+    } catch (_) { /* 再計算失敗は現状維持 */ }
+  }
 });
 
 // 表示範囲の移動に追従して URL 反映 + 再クエリする
