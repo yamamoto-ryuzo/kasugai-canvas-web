@@ -1,20 +1,22 @@
 // ベクター系 .kasc 行 → GeoJSON FeatureCollection（エンジン非依存ローダー）
 // 対象: geojson:/layer: / geoparquet:/parquet: / flatgeobuf:/fgb: / gpkg:/geopackage: /
 //       csv:/tsv: / duckdb: / sql: / kml:/kmz: / gpx: / czml: / topojson: /
-//       esrijson:/arcgis: / geojsonl:/ndjson:/jsonl: / geojsonseq:/fgseq: / wkt: / wkb: / wfs: / shp:
+//       esrijson:/arcgis: / geojsonl:/ndjson:/jsonl: / geojsonseq:/fgseq: / wkt: / wkb: /
+//       igc: / polyline:(encodedpolyline:) / gml: / wfs: / shp:
 // duckdb:/sql: のクエリ実行は window.KascLoader(shared/kasc_loader.js) へ委譲する。
 // bounds = {ranges:[{west,east}],south,north} は bbox=auto/:bbox 系の表示範囲として使う
 import { wkbToGeoJsonGeometry, sanitizeVectorPropertyValue, transformGeoJsonGeometry } from "./vector-decode.js";
 import { resolveKascUrl } from "./kasc.js";
-import { fetchProxyUrl } from "./backend.js";
+import { fetchProxyUrl, parseLocalFileReference } from "./backend.js";
+import { buildFlatGeobufSidecarWhere } from "./fgb-sidecar.js";
 
 // generic モジュール(deserialize/readMetadata=ヘッダのみ Range 取得用)。
-// flatgeobuf ピンは generic.js/geojson-geometry.js(本ファイルと kasc_loader.js)
-// /geojson.js(export-formats.js) の3モジュール5箇所。更新時は全同期
+// flatgeobuf ピンは本ファイル・kasc_loader.js・export-formats.js の複数箇所。
+// 更新時は seekable-zstd/http-reader を含め全同期
 // 読み込み済みなら追加コストは import 解決のみ
-const FGB_GENERIC_URL = "https://cdn.jsdelivr.net/npm/flatgeobuf@4.6.1/lib/mjs/generic.js/+esm";
-const HYPARQUET_URL = "https://cdn.jsdelivr.net/npm/hyparquet@1.33.1/+esm";
-const HYPARQUET_COMPRESSORS_URL = "https://cdn.jsdelivr.net/npm/hyparquet-compressors@1.1.3/+esm";
+const FGB_GENERIC_URL = "https://cdn.jsdelivr.net/npm/flatgeobuf@4.8.0/lib/mjs/generic.js/+esm";
+const HYPARQUET_URL = "https://cdn.jsdelivr.net/npm/hyparquet@1.35.2/+esm";
+const HYPARQUET_COMPRESSORS_URL = "https://cdn.jsdelivr.net/npm/hyparquet-compressors@1.1.5/+esm";
 const TOGEOJSON_URL = "https://cdn.jsdelivr.net/npm/@tmcw/togeojson@7.1.4/+esm";
 const JSZIP_URL = "https://cdn.jsdelivr.net/npm/jszip@3.10.2/+esm";
 const SHP_URL = "https://cdn.jsdelivr.net/npm/shpjs@6.2.0/+esm";
@@ -110,13 +112,15 @@ function flatgeobufRects(bounds) {
 // JSON として不正な場合に JSON.parse が例外を投げ、地物イテレーション全体が
 // 中断する(1属性の不正でレイヤー全体が読めない)。fromFeature を自前化して
 // Json→String 再パースで生文字列として救出し、他列・他地物への影響を防ぐ。
-const FGB_GEOM_URL = "https://cdn.jsdelivr.net/npm/flatgeobuf@4.6.1/lib/mjs/geojson/geometry.js/+esm";
+const FGB_GEOM_URL = "https://cdn.jsdelivr.net/npm/flatgeobuf@4.8.0/lib/mjs/geojson/geometry.js/+esm";
+const FGB_HTTP_READER_URL = "https://cdn.jsdelivr.net/npm/flatgeobuf@4.8.0/lib/mjs/http-reader.js/+esm";
+const FGB_ZSTD_URL = "https://cdn.jsdelivr.net/npm/flatgeobuf@4.8.0/lib/mjs/seekable-zstd.js/+esm";
 let fgbDecoderPromise = null;
 function loadFgbDecoder() {
   if (!fgbDecoderPromise) {
     fgbDecoderPromise = Promise.all([import(FGB_GENERIC_URL), import(FGB_GEOM_URL)])
       .then(([g, geom]) => {
-        const { deserialize, parseProperties, ColumnType } = g;
+        const { deserialize, parseProperties, ColumnType, readMetadata } = g;
         const fromFeature = (id, feature, header) => {
           let properties = null;
           try {
@@ -132,11 +136,88 @@ function loadFgbDecoder() {
             properties,
           };
         };
-        return { deserialize, fromFeature };
+        return { deserialize, readMetadata, fromFeature };
       });
     fgbDecoderPromise.catch(() => { fgbDecoderPromise = null; });
   }
   return fgbDecoderPromise;
+}
+
+
+// where= の安全な部分式を FlatGeobuf 4.8 attribute index sidecar(.fgx) の
+// deserialize(ctx.where) へ接続する。既定名は <data.fgb>.fgx、fgx=<url> で
+// 明示、fgx=off で無効化。返す条件は厳密評価の代替ではなく事前絞り込みで、
+// limit は upstream 既定100件へ落ちないよう必ず Infinity とする。
+// ヘッダ列型が必要なため、通常 FGB では readMetadata を先に1回だけ使い、
+// seekable-zstd は専用リーダーでヘッダだけ先読みし、一時的失敗時は
+// 初回デコード時に捕捉したヘッダを後続再クエリで使う
+const fgbSchemaCache = new Map();
+const fgbSchemaKey = (srcUrl, headers) => `${srcUrl}\n${headers?.authorization || ""}`;
+// sidecar 不在/対象列の索引欠落はカメラ再クエリごとに 404/索引走査失敗を
+// 繰り返さないよう短時間だけ記憶する。恒久的な negative cache にすると
+// 後から .fgx を置いた運用を拾えないため TTL 付き。nocache=on はこの記憶も bypass する
+const FGB_SIDECAR_FAILURE_TTL_MS = 60 * 1000;
+const fgbSidecarFailures = new Map();
+const isSidecarFailureCached = key => {
+  const at = fgbSidecarFailures.get(key);
+  if (!at) return false;
+  if (Date.now() - at < FGB_SIDECAR_FAILURE_TTL_MS) return true;
+  fgbSidecarFailures.delete(key);
+  return false;
+};
+const markSidecarFailure = (key, error) => {
+  const msg = String(error?.message || error || "");
+  if (/(?:index sidecar|conditions cannot use the index)/i.test(msg)) {
+    fgbSidecarFailures.set(key, Date.now());
+  }
+};
+
+const looksSeekableZstd = url => /\.(?:fgb\.zst|fgbz)(?:[?#].*)?$/i.test(String(url));
+// seekable-zstd でも sidecar 用の列型だけ先に読む。readMetadata は平文 FGB
+// 専用なので、upstream の SeekableZstdReader を仮想 Range ソースとして
+// HttpReader.openSource へ接続する(属性索引を最初のクエリから使うため)。
+// WASM 本体は最初の frame decode 時にだけ upstream が遅延ロードする
+async function readSeekableZstdMetadata(srcUrl, nocache, headers) {
+  const [zstd, http] = await Promise.all([import(FGB_ZSTD_URL), import(FGB_HTTP_READER_URL)]);
+  const source = await zstd.SeekableZstdReader.open(srcUrl, nocache, headers || {});
+  const reader = await http.HttpReader.openSource(source, nocache, headers || {}, false);
+  return reader.header;
+}
+async function prepareFlatGeobufSidecar(dataUrl, srcUrl, opts, headers, nocache, readMetadata) {
+  const whereText = String(opts?.where || "").trim();
+  if (!whereText) return null;
+  const rawSidecar = String(opts?.fgx ?? "").trim();
+  if (/^(off|none|false|0|no)$/i.test(rawSidecar)) return null;
+  const key = fgbSchemaKey(srcUrl, headers);
+  let schema = fgbSchemaCache.get(key);
+  if (!schema && typeof readMetadata === "function") {
+    try {
+      schema = looksSeekableZstd(dataUrl)
+        ? await readSeekableZstdMetadata(srcUrl, nocache, headers)
+        : await readMetadata(srcUrl, nocache, headers || {});
+      if (schema?.columns) fgbSchemaCache.set(key, schema);
+    } catch {
+      // Range/readMetadata に失敗した場合は従来経路のまま進む。通常デコード時の
+      // headerMetaFn が成功すればそちらで cache が上書きされる
+    }
+  }
+  if (!schema?.columns) return null;
+  const built = buildFlatGeobufSidecarWhere(whereText, schema.columns);
+  if (!built) return null;
+  const ctx = { where: built.where, limit: Number.POSITIVE_INFINITY };
+  // sidecar URL は必ず「プロキシ適用前の data URL」から作る。
+  // 既にプロキシ済みの srcUrl へ素朴に .fgx を足すと
+  //   /api/fetch?url=<encoded data.fgb>.fgx
+  // のように encoded target の外側へ付いてしまい、別ホストの正しい sidecar を指さない。
+  // seekable-zstd 経路では upstream が URL から sidecar 名を導出しないため、
+  // 明示指定が無い通常 FGB と同じ規約名もここで必ず ctx.sidecar へ入れる
+  const useProxy = !!opts?.proxy;
+  ctx.sidecar = rawSidecar && !/^(on|auto|true|yes|1)$/i.test(rawSidecar)
+    ? fetchProxyUrl(rawSidecar, useProxy)
+    : fetchProxyUrl(`${dataUrl}.fgx`, useProxy);
+  const failureKey = `${srcUrl}\n${ctx.sidecar}\n${[...built.columns].sort().join(",")}`;
+  if (!nocache && isSidecarFailureCached(failureKey)) return null;
+  return { ctx, columns: built.columns, failureKey };
 }
 
 // 「Not a FlatGeobuf file」失敗を検知して seekableZstd 読みへ再試行する。
@@ -146,14 +227,20 @@ function loadFgbDecoder() {
 //       proxy=on 併用時はプロキシが Range 以外を転送しないためターゲットへ届かない) }
 // 戻り値 { geojson, ranged, header }: ranged=false は再クエリしても同じ全件になる印
 async function loadFlatGeobuf(url, bounds = null, opts = null) {
-  const { deserialize, fromFeature } = await loadFgbDecoder();
+  const { deserialize, readMetadata, fromFeature } = await loadFgbDecoder();
   const fc = { type: "FeatureCollection", features: [] };
   const srcUrl = fetchProxyUrl(url, !!opts?.proxy);
   const nocache = !!opts?.nocache;
   const headers = opts?.key ? { authorization: `Bearer ${opts.key}` } : undefined;
   const fetchOpt = headers ? { headers } : undefined;
   let header = null;
-  const headerMetaFn = h => { header = h; };
+  const schemaKey = fgbSchemaKey(srcUrl, headers);
+  const headerMetaFn = h => {
+    header = h;
+    if (h?.columns) fgbSchemaCache.set(schemaKey, h);
+  };
+  const sidecar = await prepareFlatGeobufSidecar(url, srcUrl, opts, headers, nocache, readMetadata);
+  const sidecarCtx = sidecar?.ctx || null;
   const collect = async (iter, seen) => {
     for await (const feature of iter) {
       if (!feature || !feature.geometry) continue;
@@ -171,22 +258,52 @@ async function loadFlatGeobuf(url, bounds = null, opts = null) {
   };
   const isNotFgb = e => /not a flatgeobuf/i.test(String(e && e.message || e));
   const rects = flatgeobufRects(bounds);
-  if (rects) {
-    try {
+  const readIndexed = async sc => {
+    const baseCtx = { nocache, headers, headerMetaFn, fromFeature };
+    if (rects) {
       const seen = rects.length > 1 ? new Set() : null;
       for (const rect of rects) {
         try {
-          await collect(deserialize(srcUrl, { rect, nocache, headers, headerMetaFn, fromFeature }), seen);
+          await collect(deserialize(srcUrl, { ...baseCtx, ...sc, rect }), seen);
         } catch (e) {
           // seekable Zstandard 圧縮 FGB (.fgb.zst/.fgbz) は仮想デコード層の上で
           // 同じ Range 読みが効く。平文 FGB との識別はマジックバイト失敗で行う
           if (!isNotFgb(e)) throw e;
-          await collect(deserialize(srcUrl, { rect, seekableZstd: true, nocache, headers, headerMetaFn, fromFeature }), seen);
+          await collect(deserialize(srcUrl, { ...baseCtx, ...sc, rect, seekableZstd: true }), seen);
         }
       }
-      return { geojson: fc, ranged: true, header };
+    } else if (sc) {
+      // bbox=off/全件モードでも、where= が sidecar 索引へ写像できるときは
+      // 属性一致地物だけを Range 読みする。厳密な where-eval は後段でも実行される
+      try {
+        await collect(deserialize(srcUrl, { ...baseCtx, ...sc }), null);
+      } catch (e) {
+        if (!isNotFgb(e)) throw e;
+        await collect(deserialize(srcUrl, { ...baseCtx, ...sc, seekableZstd: true }), null);
+      }
+    }
+  };
+  if (rects || sidecarCtx) {
+    try {
+      await readIndexed(sidecarCtx);
+      return { geojson: fc, ranged: !!rects, header };
     } catch (error) {
-      console.warn(`flatgeobuf 範囲読み失敗(索引なし・Range 非対応等)。全件へフォールバック: ${url}`, error);
+      if (sidecarCtx && sidecar?.failureKey && !nocache) markSidecarFailure(sidecar.failureKey, error);
+      // sidecar 不在/索引欠落で失敗した場合でも、空間索引だけは使えることがある。
+      // そのため bbox=auto では sidecar 無しへ一段フォールバックしてから全件へ落とす
+      if (sidecarCtx && rects) {
+        console.warn(`flatgeobuf 属性索引読み失敗(sidecar なし・索引欠落等)。空間索引のみで再試行: ${url}`, error);
+        fc.features.length = 0;
+        header = null;
+        try {
+          await readIndexed(null);
+          return { geojson: fc, ranged: true, header };
+        } catch (spatialError) {
+          console.warn(`flatgeobuf 空間索引読みも失敗。全件へフォールバック: ${url}`, spatialError);
+        }
+      } else {
+        console.warn(`flatgeobuf 範囲/属性索引読み失敗(索引なし・sidecar なし・Range 非対応等)。全件へフォールバック: ${url}`, error);
+      }
       fc.features.length = 0;
     }
   }
@@ -1391,24 +1508,115 @@ async function loadIgc(url) {
 }
 
 // エンコードドポリライン（Google Polyline Algorithm）。ファイルは1行1本の
-// エンコード文字列を想定（複数行は各地物化）。factor=/geometryLayout= で
-// 精度・座標次元を指定可能（既定 1e5/XY）
+// エンコード文字列を想定（複数行は各地物化）。factor= は倍率、precision= は
+// 小数桁数（6 → 1e6）、geometryLayout= で座標次元を指定可能（既定 1e5/XY）
+function polylineFactor(opts) {
+  if (opts.factor != null && opts.factor !== "") {
+    const factor = Number(opts.factor);
+    if (!Number.isFinite(factor) || factor <= 0) {
+      throw new Error(`polyline factor は正の数値で指定してください: ${opts.factor}`);
+    }
+    return factor;
+  }
+  if (opts.precision != null && opts.precision !== "") {
+    const precision = Number(opts.precision);
+    if (!Number.isInteger(precision) || precision < 0 || precision > 10) {
+      throw new Error(`polyline precision は 0〜10 の整数で指定してください: ${opts.precision}`);
+    }
+    return 10 ** precision;
+  }
+  return undefined;
+}
+
+function polylineLayout(opts) {
+  const raw = opts.geometryLayout || opts.geometrylayout || opts.layout;
+  if (raw == null || raw === "") return undefined;
+  const layout = String(raw).trim().toUpperCase();
+  if (!["XY", "XYZ", "XYM", "XYZM"].includes(layout)) {
+    throw new Error(`polyline geometryLayout は XY/XYZ/XYM/XYZM で指定してください: ${raw}`);
+  }
+  return layout;
+}
+
+// Google 仕様の文字列構造を事前検査する。ol/format/Polyline は範囲外文字や
+// 継続ビットのまま終わる切断列でも例外を出さず、欠損した座標を返すことがあるため、
+// ここで不正行を確実に識別する（デコード自体は引き続き ol/format/Polyline）
+function encodedPolylineStructureError(line, stride) {
+  let integers = 0;
+  let continued = false;
+  for (let i = 0; i < line.length; i++) {
+    const code = line.charCodeAt(i);
+    // +63 後の出力は ASCII 63('?')〜126('~')。backslash もデータ上は通常文字
+    if (code < 63 || code > 126) return `範囲外文字 U+${code.toString(16).padStart(4, "0")} (位置${i + 1})`;
+    continued = (code - 63) >= 0x20;
+    if (!continued) integers++;
+  }
+  if (continued) return "継続ビットのまま終端しています";
+  if (!integers) return "座標値がありません";
+  if (integers % stride) return `座標値数 ${integers} が次元数 ${stride} の倍数ではありません`;
+  return null;
+}
+
+// ol LineString(XY/XYZ/XYM/XYZM) → GeoJSON Feature。M 次元は GeoJSON ジオメトリで
+// 表現できないため properties.m（座標順の配列）へ保持し、描画座標は XY(Z) に限定する
+function olPolylineFeatureToGeoJSON(feature) {
+  const geometry = feature?.getGeometry?.();
+  if (!geometry || geometry.getType?.() !== "LineString") return null;
+  const flat = geometry.getFlatCoordinates();
+  const stride = geometry.getStride?.() || 2;
+  const layout = geometry.getLayout?.() || "XY";
+  const hasZ = layout.includes("Z");
+  const hasM = layout.includes("M");
+  const coordinates = [];
+  const measures = [];
+  for (let i = 0; i + stride <= flat.length; i += stride) {
+    const c = [flat[i], flat[i + 1]];
+    let offset = 2;
+    if (hasZ) c.push(flat[i + offset++]);
+    coordinates.push(c);
+    if (hasM) measures.push(flat[i + offset]);
+  }
+  const properties = { ...(feature.getProperties?.() || {}) };
+  delete properties.geometry;
+  if (hasM) properties.m = measures;
+  return { type: "Feature", properties, geometry: { type: "LineString", coordinates } };
+}
+
 async function loadPolyline(url, opts = {}) {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`polyline ${res.status}`);
   const ol = await loadOlFormats();
+  const layout = polylineLayout(opts);
   const fmt = new ol.Polyline({
-    factor: opts.factor ? Number(opts.factor) : undefined,
-    geometryLayout: opts.geometryLayout || opts.layout || undefined,
+    factor: polylineFactor(opts),
+    geometryLayout: layout,
   });
+  const stride = { XY: 2, XYZ: 3, XYM: 3, XYZM: 4 }[layout || "XY"];
   const lines = stripBom(await res.text()).split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-  const feats = [];
-  for (const line of lines) {
+  const features = [];
+  const invalid = [];
+  lines.forEach((line, index) => {
+    const structureError = encodedPolylineStructureError(line, stride);
+    if (structureError) {
+      invalid.push(`${index + 1}行目: ${structureError}`);
+      return;
+    }
     try {
-      feats.push(...fmt.readFeatures(line, { dataProjection: "EPSG:4326", featureProjection: "EPSG:4326" }));
-    } catch {}
+      const decoded = fmt.readFeatures(line, { dataProjection: "EPSG:4326", featureProjection: "EPSG:4326" });
+      const converted = decoded.map(olPolylineFeatureToGeoJSON).filter(f => f?.geometry?.coordinates?.length);
+      if (!converted.length) invalid.push(`${index + 1}行目: 有効な座標へデコードできません`);
+      else features.push(...converted);
+    } catch (e) {
+      invalid.push(`${index + 1}行目: ${e?.message || e}`);
+    }
+  });
+  if (invalid.length) {
+    const shown = invalid.slice(0, 5).join(" / ");
+    console.warn(`encoded polyline (${url}): ${invalid.length}行を読み飛ばしました — ${shown}${invalid.length > 5 ? " / …" : ""}`);
   }
-  return olFeaturesToGeoJSON(ol, feats);
+  const fc = { type: "FeatureCollection", features };
+  for (const f of fc.features) cleanOlGeometry(f.geometry);
+  return fc;
 }
 
 // GML（OGC 地物 XML・WFS GetFeature の GML 応答も同様）。srsName は文書宣言を
@@ -1468,6 +1676,19 @@ function stripSqlTail(query) {
     if (!m) return q;
     q = q.slice(0, m.index).trim();
   }
+}
+
+// SQL 文字列内のファイル参照を URL 化する。相対パス(canvas_data/ 等)は
+// プロジェクト基準、Windows 絶対パス・UNC・file: URL はローカルアプリの
+// /api/local-file 経由(能力がある場合)へ変換する。SQL 文字列は既に
+// シングルクォート内なので、通常の文字列値は parseLocalFileReference に
+// 該当しない限り変更しない
+function rewriteSqlFileReferences(query, baseUrl) {
+  return String(query || "")
+    .replace(/'((?:\.\.?\/|(?:canvas_data|DATA)\/)[^']+)'/gi, (_, ref) => `'${resolveKascUrl(ref, baseUrl)}'`)
+    .replace(/'([^']+)'/g, (whole, ref) => parseLocalFileReference(ref)
+      ? `'${resolveKascUrl(ref, baseUrl)}'`
+      : whole);
 }
 
 // ---- ogrsql: OGR SQL SELECT 文のクライアント実行(shared/ogr-sql.js) ----
@@ -1573,9 +1794,8 @@ function toKascLoaderItem(item, baseUrl, bounds) {
   };
   if (it.bboxAuto) it.bboxBounds = bounds || null;
   if (item.type === "sql") {
-    // クエリ内の相対ファイル参照をプロジェクト基準の絶対URLへ解決(httpfs経由で読める形に)
-    it.query = stripSqlTail(item.url)
-      .replace(/'((?:\.\.?\/|(?:canvas_data|DATA)\/)[^']+)'/gi, (_, ref) => `'${resolveKascUrl(ref, baseUrl)}'`);
+    // クエリ内のファイル参照を httpfs 経由で読める URL へ解決(相対=プロジェクト基準、ローカルパス=/api/local-file)
+    it.query = rewriteSqlFileReferences(stripSqlTail(item.url), baseUrl);
   } else {
     it.url = resolveKascUrl(item.url, baseUrl);
   }
@@ -1699,7 +1919,12 @@ export async function loadVectorItem(item, baseUrl, bounds = null, hooks = null)
       proxy: /^(on|true|yes|1)$/i.test(String(item.opts?.proxy ?? "")),
       nocache: /^(on|true|yes|1)$/i.test(String(item.opts?.nocache ?? "")),
       key: item.opts?.key || undefined,
+      where: item.opts?.where || undefined,
+      fgx: item.opts?.fgx || item.opts?.sidecar || undefined,
     };
+    if (fgbOpts.fgx && !/^(on|off|auto|true|false|yes|no|1|0|none)$/i.test(String(fgbOpts.fgx))) {
+      fgbOpts.fgx = resolveKascUrl(fgbOpts.fgx, baseUrl);
+    }
     const result = await loadFlatGeobuf(url, viewportQuery ? bounds : null, fgbOpts);
     // ヘッダメタ(件数/索引有無/列定義/CRS/envelope)を item 上に保持し、
     // 各エンジンのレイヤー一覧(listLayers)や情報表示から参照できるようにする

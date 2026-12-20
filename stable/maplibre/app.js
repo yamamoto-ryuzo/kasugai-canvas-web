@@ -1,6 +1,6 @@
 // KASUGAI Canvas — MapLibre フロント
 // .kasc プレイヤーモード: projects/<id>/ の .kasc+canvas_data/ を MapLibre GL で再生する
-import * as maplibregl from "https://cdn.jsdelivr.net/npm/maplibre-gl@6.19.0/dist/maplibre-gl.mjs";
+import * as maplibregl from "https://cdn.jsdelivr.net/npm/maplibre-gl@6.23.0/dist/maplibre-gl.mjs";
 import { loadKascProject, NON_LAYER_TYPES, parseKasc, resolveKascUrl, camToZoom, zoomToCamHeightView, heightToViewZoom, viewZoomToHeight, groundCenterFromCam, camFromGroundCenter, parseUrlView, hasUrlView, writeUrlView, geojsonExtent, splitKascTitle, appendGroupedTitleOptions, syncBasemapList, sanitizeAttributionFragment, layerAttribution, loadKascInfoContent, buildWmsTileTemplate, buildWmtsTileTemplate, rewriteKascVisibility, rewriteKascLineVisibility, rewriteKascLineOpt, themeShowSet, kascTitleInTheme, normKascTitle, fillThemeSelect, loadKascBookmarks, parseQgisBookmarksXml, qgisBookmarkToCam, downloadQgisBookmarksXml, downloadKascCamLines, projectsBaseUrl, applyPanelTitle, defaultPointRadius, cssColorAlpha, markerSymbolSpec, togeojsonIconSpec, kascOptOn, parseImageOverlay, kascScaleZoomRange, applyKascGroupStates, setAllLayerGroupsExpanded, parseKascPluginLine } from "../shared/kasc.js";
 import { initI18n, t, applyI18n } from "../shared/i18n.js";
 import { createKascPortal } from "../shared/portal.js";
@@ -30,7 +30,7 @@ import { initUiConfig } from "../shared/ui-config.js";
 
 import { stripPmtilesScheme, pmtilesProtocolUrl, readPmtilesArchive, mvtStyle } from "../shared/mvt.js";
 import { groundDeckTileset } from "../shared/deck-ground.js";
-import { buildDeckDrapeLayers, invalidateDeckTerrainCovers, isGoogle3dTilesUrl, withGoogleTileKey, ensureGoogleTileKeyFetch, parseDeckTile3dOpts, ensureI3sLoader, deckWantsI3s } from "../shared/deck-drape.js";
+import { buildDeckDrapeLayers, invalidateDeckTerrainCovers, isGoogle3dTilesUrl, withGoogleTileKey, ensureGoogleTileKeyFetch, parseDeckTile3dOpts, applyI3sMeshSubLayerType, ensureI3sLoader, deckWantsI3s, ensureCesiumIonLoader, deckWantsCesiumIon } from "../shared/deck-drape.js";
 import { qmlLegendSwatchDataUrl, defaultVectorLegendSpec, installLayerVisibilityResolver, installExprFeatureResolver, bakeQmlLabels, maplibreApplyQml, setMapScaleGetter } from "../shared/qml-2d.js";
 import { shapeburstDistanceCanvas, projectPolysWebMercator } from "../shared/qml-style.js";
 import { renderLayerLegendPicker } from "../shared/legend-tab.js";
@@ -88,6 +88,9 @@ const panel = {
   attrContent: document.querySelector("#attr-content"),
 };
 
+const mapQuery = new URLSearchParams(location.search);
+const mapZoomSnap = Number(mapQuery.get("zoomsnap"));
+const mapZoomSnapOffset = Number(mapQuery.get("zoomsnapoffset"));
 const map = new maplibregl.Map({
   container: "map",
   // glyphs は QML <labeling> の symbol レイヤが必要とするフォント PBF。
@@ -98,6 +101,10 @@ const map = new maplibregl.Map({
   localIdeographFontFamily: "sans-serif",
   center: [139.767, 35.681],
   zoom: 10,
+  ...(mapQuery.has("zoomsnap") && Number.isFinite(mapZoomSnap) && mapZoomSnap >= 0
+    ? { zoomSnap: mapZoomSnap } : {}),
+  ...(mapQuery.has("zoomsnapoffset") && Number.isFinite(mapZoomSnapOffset)
+    ? { zoomSnapOffset: mapZoomSnapOffset } : {}),
   attributionControl: false, // 出典は Cesium 版と同型の右下オーバーレイで表示
 });
 // 標準 NavigationControl（拡縮・方位）は使わず、右上の
@@ -663,7 +670,7 @@ function removeManaged() {
 
 // ---- deck.gl（3dtiles: 行専用・初回利用時にCDNから遅延ロード） ----
 // 軽量プレイヤー維持のため 3dtiles を含む .kasc の時だけ読み込む
-const DECK_CDN = "https://cdn.jsdelivr.net/npm/deck.gl@9.4.1/dist.min.js";
+const DECK_CDN = "https://cdn.jsdelivr.net/npm/deck.gl@9.4.2/dist.min.js";
 let deckLoadPromise = null;
 function loadDeck() {
   if (window.deck) return Promise.resolve(window.deck);
@@ -775,9 +782,16 @@ function syncDeckLayers() {
       onTileError: (tile, url, message) => {
         console.warn(`3dtiles タイル読込失敗 (${def.item?.title || lid}): ${url} ${message || ""}`);
       },
+      // tileset.json 自体の失敗・レイヤー内部エラーも黙殺しない。
+      // true を返して deck 側へ handled とし、地図全体の描画は継続する
+      onError: error => {
+        console.warn(`3dtiles レイヤーエラー (${def.item?.title || lid}):`, error?.message || error);
+        return true;
+      },
     };
     if (def.pointSize) opts.pointSize = def.pointSize;
     if (def.loaderObj) opts.loader = def.loaderObj;
+    if (deckWantsI3s(def.item?.opts)) applyI3sMeshSubLayerType(def.deckProps, deck);
     // operation=/pointcolor=/deckopts= の反映（operation 指定時は自動値を上書き）
     Object.assign(opts, def.deckProps);
     layers.push(new deck.Tile3DLayer(opts));
@@ -943,6 +957,26 @@ function mvtVectorKinds(opts = {}) {
       "circle-stroke-width": 1,
     }],
   ];
+}
+
+// MapLibre 固有 filter。カメラ依存式は symbol layer の filter に限り有効。
+function mapLibreFilter(opts = {}) {
+  if (!opts.mlfilter) return null;
+  try {
+    const value = JSON.parse(String(opts.mlfilter));
+    if (!Array.isArray(value) || typeof value[0] !== "string") {
+      throw new Error("filter は MapLibre expression array が必要です");
+    }
+    return value;
+  } catch (e) {
+    console.warn("mlfilter= を読み込めません:", e?.message || e);
+    return null;
+  }
+}
+
+function withMapLibreFilter(filter, kind, customFilter) {
+  if (!customFilter || kind !== "symbol") return filter;
+  return filter ? ["all", filter, customFilter] : customFilter;
 }
 
 // pmtiles プロトコルは使う行がある時だけ CDN から遅延ロードして登録する
@@ -1223,11 +1257,15 @@ async function addKascLayer(item, baseUrl, preloaded, beforeIdFn) {
       deckProps: parseDeckTile3dOpts(opts),
     };
     deckDefs.set(lid, def);
-    // loader=i3s: @loaders.gl/i3s は UMD 未同梱のため遅延ロードして反映
+    // loader=i3s / loader=cesium-ion: 各 loader は deck.gl UMD 未同梱または非公開のため遅延ロードして反映。
+    // 初回 sync 前に待つ（先に Tiles3DLoader 既定で tileset 読込が走ると
+    // URL を誤判定し、loader 差替え時に deck 内部状態も壊れる）
     if (deckWantsI3s(opts)) {
-      ensureI3sLoader()
-        .then(l => { def.loaderObj = l; syncDeckLayers(); })
-        .catch(e => console.warn(e?.message || e));
+      try { def.loaderObj = await ensureI3sLoader(); }
+      catch (e) { console.warn(e?.message || e); }
+    } else if (deckWantsCesiumIon(opts, def.url)) {
+      try { def.loaderObj = await ensureCesiumIonLoader(); }
+      catch (e) { console.warn(e?.message || e); }
     }
     lids.push(lid);
     opas.set(lid, { prop: "opacity", base: opacity });
@@ -1316,12 +1354,14 @@ async function addKascLayer(item, baseUrl, preloaded, beforeIdFn) {
     const vis = item.visible ? "visible" : "none";
     const before = beforeId();
     for (const sl of srcLayers) {
+      const mlFilter = mapLibreFilter(opts);
       for (const [kind, filter, paint] of mvtVectorKinds(opts)) {
+        const layerFilter = withMapLibreFilter(filter, kind, mlFilter);
         const lid = `${sid}-${sl}-${kind}`;
-        map.addLayer(applyVisZoom({ id: lid, type: kind, source: sid, "source-layer": sl, filter, paint, layout: { visibility: vis } }, item), before);
+        map.addLayer(applyVisZoom({ id: lid, type: kind, source: sid, "source-layer": sl, filter: layerFilter, paint, layout: { visibility: vis } }, item), before);
         lids.push(lid);
         if (!filters) filters = new Map();
-        filters.set(lid, filter);
+        filters.set(lid, layerFilter);
         opas.set(lid, { prop: `${kind}-opacity`, base: typeof paint?.[`${kind}-opacity`] === "number" ? paint[`${kind}-opacity`] : 1 });
       }
     }
@@ -1377,6 +1417,14 @@ async function addKascLayer(item, baseUrl, preloaded, beforeIdFn) {
     if (env) item._env = env;
     item._geojson = geojson;
     const before = beforeId();
+    const mlFilter = mapLibreFilter(item.opts || {});
+    // 6.21: fill の角丸。距離はメートル単位で指定する。
+    const roundDistance = Number(item.opts?.mlround);
+    if (Number.isFinite(roundDistance) && roundDistance >= 0) {
+      kinds = kinds.map(([kind, filter, paint, layout]) => kind === "fill"
+        ? [kind, filter, { ...paint, "fill-rounded-corner-distance": roundDistance }, layout]
+        : [kind, filter, paint, layout]);
+    }
     const hasPoints = geojson.features?.some(f => /point/i.test(f?.geometry?.type || ""));
     const wantCluster = hasPoints && (item._qml?.cluster ? item._qml.cluster.kind === "cluster" : kascOptOn(item.opts?.cluster));
     const wantHeat = hasPoints && (kascOptOn(item.opts?.heat ?? item.opts?.heatmap) || !!item._qml?.heatmap);
@@ -1411,23 +1459,32 @@ async function addKascLayer(item, baseUrl, preloaded, beforeIdFn) {
       ? extrudeOpt : (item._qml?.d25?.height || 0);
     const extrudeBase = Number(item.opts?.z) || 0;
     if (extrudeH > 0) {
-      // fill-extrusion-opacity/base 関連はデータ駆動不可のため、QML 側は
-      // アルファ込みの __kasc_fillx を色へ使い opacity は定数化する
+      // maplibre-gl 6.20 から fill-extrusion-opacity はデータ駆動可。
+      // fill の色/不透明度式をそのまま引き継ぎ、QML でも地物ごとの
+      // アルファ( __kasc_fopa )を extrusion へ反映する
       kinds = kinds.map(([kind, filter, paint, layout]) => {
         if (kind !== "fill") return [kind, filter, paint, layout];
         const usesQmlFill = JSON.stringify(paint?.["fill-color"] ?? "").includes("__kasc_fill");
-        const opa = paint?.["fill-opacity"];
-        const opaConst = typeof opa === "number" ? opa : usesQmlFill ? 1
-          : (Array.isArray(opa) ? opa[opa.length - 1] : 1) ?? 1;
         return ["fill-extrusion", filter, {
-          // fill-pattern レイヤは fill-color を持たないため色未定義になる。
-          // その場合も QML のアルファ込み塗り色(__kasc_fillx)へ倒す
+          // fill-pattern レイヤは fill-color を持たないため、QML の不透明化済み
+          // 塗り色(__kasc_fill_opaque)をshade計算の基色へ使う
           "fill-extrusion-color": (usesQmlFill || paint["fill-color"] === undefined)
-            ? ["coalesce", ["get", "__kasc_fillx"], "rgba(58,123,213,0.5)"]
+            ? ["coalesce", ["get", "__kasc_fill_opaque"], ["get", "__kasc_fill"], "#3a7bd5"]
             : paint["fill-color"],
-          "fill-extrusion-opacity": opaConst,
+          "fill-extrusion-opacity": paint["fill-opacity"] ?? 1,
           ...(paint["fill-pattern"] ? { "fill-extrusion-pattern": paint["fill-pattern"] } : {}),
-          ...(paint["fill-layer-blend"] ? { "fill-extrusion-layer-blend": paint["fill-layer-blend"] } : {}),
+          ...(item.opts?.roofcolor ? { "fill-extrusion-roof-color": item.opts.roofcolor } : {}),
+          ...(Number.isFinite(Number(item.opts?.roofheight)) && item.opts.roofheight !== ""
+            ? { "fill-extrusion-roof-height": Math.max(0, Number(item.opts.roofheight)) } : {}),
+          ...(Number.isFinite(Number(item.opts?.aowall)) && item.opts.aowall !== ""
+            ? { "fill-extrusion-ambient-occlusion-wall-intensity": Math.min(1, Math.max(0, Number(item.opts.aowall))) } : {}),
+          ...(Number.isFinite(Number(item.opts?.aowallradius)) && item.opts.aowallradius !== ""
+            ? { "fill-extrusion-ambient-occlusion-wall-radius": Math.max(0, Number(item.opts.aowallradius)) } : {}),
+          ...(Number.isFinite(Number(item.opts?.aoground)) && item.opts.aoground !== ""
+            ? { "fill-extrusion-ambient-occlusion-ground-intensity": Math.min(1, Math.max(0, Number(item.opts.aoground))) } : {}),
+          ...(Number.isFinite(Number(item.opts?.aogroundradius)) && item.opts.aogroundradius !== ""
+            ? { "fill-extrusion-ambient-occlusion-ground-radius": Math.max(0, Number(item.opts.aogroundradius)) } : {}),
+          // fill-extrusion-layer-blend は Style Spec に無いため転送しない
           "fill-extrusion-height": extrudeH,
           "fill-extrusion-base": extrudeBase,
         }, layout];
@@ -1496,10 +1553,11 @@ async function addKascLayer(item, baseUrl, preloaded, beforeIdFn) {
     const kindSeen = {};
     let firstLineLid = null;
     for (const [kind, filter, paint, layout] of kinds) {
+      const layerFilter = withMapLibreFilter(filter, kind, mlFilter);
       kindSeen[kind] = (kindSeen[kind] || 0) + 1;
       const lid = kindCount[kind] > 1
         ? `${sid}-${kind}-${kindSeen[kind]}` : `${sid}-${kind}`;
-      const def = { id: lid, type: kind, source: sid, filter, paint, layout: { ...layout, visibility: item.visible ? "visible" : "none" } };
+      const def = { id: lid, type: kind, source: sid, filter: layerFilter, paint, layout: { ...layout, visibility: item.visible ? "visible" : "none" } };
       if (zoomRange) { def.minzoom = zoomRange.minzoom; def.maxzoom = zoomRange.maxzoom; }
       // ラベル縮尺表示はラベル用 symbol レイヤへだけ適用(地物描画や
       // アイコン/centroid の symbol レイヤには影響させない)
@@ -1511,7 +1569,7 @@ async function addKascLayer(item, baseUrl, preloaded, beforeIdFn) {
       lids.push(lid);
       if (!firstLineLid && kind === "line") firstLineLid = lid;
       if (!filters) filters = new Map();
-      filters.set(lid, filter);
+      filters.set(lid, layerFilter);
       // symbol レイヤに symbol-opacity は無いため text-opacity を使う
       const opaProp = kind === "symbol" ? "text-opacity" : `${kind}-opacity`;
       opas.set(lid, { prop: opaProp, base: typeof paint?.[opaProp] === "number" ? paint[opaProp] : 1 });
@@ -2648,14 +2706,37 @@ async function renderProject(loadedId, baseUrl, doc, manifest) {
       if (typeof li.color === "string" && /^#[0-9a-f]{6}$/i.test(li.color.trim())) {
         spec.color = li.color.trim();
       }
+      // 6.23 拡張: ambient-color/ambient-intensity/shadow-intensity(環境光・影の強さ)
+      const hexL = v => (/^#[0-9a-f]{6}$/i.test(String(v || "").trim()) ? String(v).trim() : null);
+      const ac = hexL(li.ambientcolor ?? li["ambient-color"]);
+      if (ac) spec["ambient-color"] = ac;
+      const ai = Number(li.ambient ?? li["ambient-intensity"]);
+      if (Number.isFinite(ai)) spec["ambient-intensity"] = Math.min(Math.max(ai, 0), 1);
+      const si = Number(li.shadow ?? li["shadow-intensity"]);
+      if (Number.isFinite(si)) spec["shadow-intensity"] = Math.min(Math.max(si, 0), 1);
       map.setLight(spec);
     }
   } catch (_) {}
-  // scene3d: 行の background=#RRGGBB → globe 投影時の sky-color へ反映する指定を保持
+  // scene3d: 行の background=#RRGGBB → sky-color、fog 系 opts → sky の fog/大気プロパティへ(#60)
+  // fogcolor=#RRGGBB horizoncolor=#RRGGBB horizonfogblend=N foggroundblend=N skyhorizonblend=N atmosphereblend=N
   try {
-    const sbg = String(doc.scene3d?.opts?.background || "").trim();
+    const so = doc.scene3d?.opts || {};
+    const sbg = String(so.background || "").trim();
     scene3dSkyColor = /^#[0-9a-f]{6}$/i.test(sbg) ? sbg : null;
-    if (currentProjection === "globe") applyProjection("globe");
+    const hex = v => (/^#[0-9a-f]{6}$/i.test(String(v || "").trim()) ? String(v).trim() : null);
+    const num = v => (Number.isFinite(Number(v)) ? Number(v) : null);
+    const fog = {};
+    const fc = hex(so.fogcolor), hc = hex(so.horizoncolor);
+    if (fc) fog["fog-color"] = fc;
+    if (hc) fog["horizon-color"] = hc;
+    const fb = num(so.horizonfogblend), gb = num(so.foggroundblend);
+    const sb = num(so.skyhorizonblend), ab = num(so.atmosphereblend);
+    if (fb != null) fog["horizon-fog-blend"] = fb;
+    if (gb != null) fog["fog-ground-blend"] = gb;
+    if (sb != null) fog["sky-horizon-blend"] = sb;
+    if (ab != null) fog["atmosphere-blend"] = ab;
+    scene3dFogOpts = Object.keys(fog).length ? fog : null;
+    applySkyAndFog();
   } catch (_) {}
 
   // エンジン切替の引継ぎ状態を初期描画へ反映(初回のみ)
@@ -3387,11 +3468,22 @@ function applyTerrain() {
 let scene3dSkyColor = null;
 let currentProjection = "mercator";
 function applyProjection(type) {
-  currentProjection = /globe/i.test(String(type)) ? "globe" : "mercator";
+  const t = String(type || "");
+  currentProjection = /globe/i.test(t) ? "globe" : /vertical/i.test(t) ? "vertical-perspective" : "mercator";
   try { map.setProjection({ type: currentProjection }); } catch (_) { return; }
+  applySkyAndFog();
+}
+
+// scene3d: 行の fog 系オプション(fogcolor=/horizoncolor=/horizonfogblend=/foggroundblend=/
+// skyhorizonblend=/atmosphereblend=)を保持。globe 時の大気と mercator/terrain の霧に使う(#60)
+let scene3dFogOpts = null;
+function applySkyAndFog() {
   try {
-    if (currentProjection === "globe") {
-      map.setSky(scene3dSkyColor ? { "sky-color": scene3dSkyColor } : {});
+    const sky = {};
+    if (scene3dSkyColor) sky["sky-color"] = scene3dSkyColor;
+    if (scene3dFogOpts) Object.assign(sky, scene3dFogOpts);
+    if (currentProjection === "globe" || Object.keys(sky).length) {
+      map.setSky(sky);
     } else {
       map.setSky(undefined);
     }

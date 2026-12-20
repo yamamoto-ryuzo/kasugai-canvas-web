@@ -10,9 +10,9 @@
   "imports": {
     "rbush": "https://cdn.jsdelivr.net/npm/rbush@4.0.1/+esm",
     "earcut": "https://cdn.jsdelivr.net/npm/earcut@3.2.4/+esm",
-    "pbf": "https://cdn.jsdelivr.net/npm/pbf@5.1.2/+esm",
+    "pbf": "https://cdn.jsdelivr.net/npm/pbf@5.2.1/+esm",
     "geotiff": "https://cdn.jsdelivr.net/npm/geotiff@3.1.0-beta.0/+esm",
-    "zarrita": "https://cdn.jsdelivr.net/npm/zarrita@0.7.5/+esm"
+    "zarrita": "https://cdn.jsdelivr.net/npm/zarrita@0.7.7/+esm"
   }
 }
 </script>
@@ -316,7 +316,7 @@
       <input id="inspector-add-file" type="file" multiple style="display:none;" />
       <button id="inspector-add-file-button" type="button" style="flex:0 0 auto;">canvas_data/ に保存して追加</button>
     </div>
-    <p class="note">選択したファイルを canvas_data/ へ保存し（ローカルサーバー版はサーバー側、それ以外は上で選択したフォルダ）、対応形式なら設定行を追記して即時反映します。対応: .geojson .json .gpkg .fgb .parquet</p>
+    <p class="note">選択したファイルを canvas_data/ へ保存し（ローカルサーバー版はサーバー側、それ以外は上で選択したフォルダ）、対応形式なら設定行を追記して即時反映します。対応: .geojson .json .gpkg .fgb .parquet .kml .kmz .gpx .csv .tsv .shp .zip(Shapefile ZIP) など（Cesium は GeoTIFF も）。ローカルサーバー版ではレイヤー行の URL 欄に C:\data\x.geojson や file:///C:/data/x.geojson も直接指定できます。</p>
   </div>
 <div class="set-pane" id="setpane-ai" hidden></div>
 <div class="set-pane" id="setpane-gmaps" hidden>

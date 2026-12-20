@@ -1,7 +1,8 @@
 // .kasc 行パーサー + プロジェクトローダー（エンジン非依存コア）
 // 行形式: 種類:タイトル|URL|出典|オプション名=値|on/off   （docs/use/6-2-インスペクター.html 参照）
 // 対象: /projects/<id>/ の標準プロジェクト（外部登録プロジェクトの @parent 解決は未対応）
-import { backendBaseUrl, detectBackend, markBackendUnreachable } from "./backend.js";
+import { backendBaseUrl, detectBackend, localFileApiUrl, markBackendUnreachable } from "./backend.js";
+import { fetchRemoteAuth, extractUrlCredentials, registerRemoteAuth } from "./remote-auth.js";
 
 const BOOL_RE = /^(on|off|true|false)$/i;
 const KV_RE = /^([A-Za-z_][\w-]*)\s*=\s*(.*)$/;
@@ -96,7 +97,9 @@ export function parseKasc(text) {
     if (!line || line.startsWith("#") || line.startsWith("//")) continue;
     const sep = line.indexOf(":");
     if (sep < 0) continue;
-    const type = line.slice(0, sep).trim().toLowerCase();
+    const rawType = line.slice(0, sep).trim().toLowerCase();
+    // encodedpolyline: は polyline: の明示別名として受理し、内部型は正規形へ揃える
+    const type = rawType === "encodedpolyline" ? "polyline" : rawType;
     // sql:/ogrsql: はクエリ全体が行末までの値なので where= マージを適用しない
     // (クエリ内の `| where=` は式ではなくクエリ本文の一部として残す)
     const parts = (type === "sql" || type === "ogrsql")
@@ -235,11 +238,13 @@ export function parseKasc(text) {
     }
     if (type === "scene3d") {
       // scene3d: 名前 | background=#RRGGBB | skybox=on|off | shadows=on|off | ao=on|off | edl=on|off — QGIS 3Dシーン設定(#60)
+      //   MapLibre 拡張: fogcolor=/horizoncolor=#RRGGBB horizonfogblend=N foggroundblend=N skyhorizonblend=N atmosphereblend=N → setSky の fog/大気
       doc.scene3d = classifyParts(parts.slice(1), { type, title: parts[0] || "", url: "", line });
       continue;
     }
     if (type === "light") {
       // light: 名前 | az=方位度 | el=仰角度 | intensity=N | color=#RRGGBB — 平行光源(#60)
+      //   MapLibre 拡張(6.23): ambientcolor=#RRGGBB ambient=N shadow=N → ambient-color/ambient-intensity/shadow-intensity
       doc.lights.push(classifyParts(parts.slice(1), { type, title: parts[0] || "", url: "", line }));
       continue;
     }
@@ -1056,7 +1061,7 @@ async function unpackKascZip(u8, kascUrl) {
 // エンジン側が独自に ?kasc= URL を fetch する経路はこの関数を使うと
 // ZIP 直読も透過的にサポートされる
 export async function readKascSource(kascUrl) {
-  const res = await fetch(kascUrl, { cache: "no-store" });
+  const res = await fetchRemoteAuth(kascUrl);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const u8 = new Uint8Array(await res.arrayBuffer());
   if (u8.length > 4 && u8[0] === 0x50 && u8[1] === 0x4b) {
@@ -1092,6 +1097,8 @@ export function resolveKascUrl(url, projectBaseUrl) {
     const path = url.slice(6).replace(/^\/+/, "");
     return base ? `${base}/api/cloud/file?path=${encodeURIComponent(path)}` : url;
   }
+  const localFileUrl = localFileApiUrl(url);
+  if (localFileUrl) return localFileUrl;
   if (/^kasczip:/i.test(url)) return resolveKascZipRef(url);
   if (/^[a-z][a-z0-9+.-]*:/i.test(url)) return url; // http/data/blob/localfs 等は素通し
   const base = /^[a-z][a-z0-9+.-]*:\/\//i.test(String(projectBaseUrl || ""))
@@ -1145,10 +1152,19 @@ async function loadKascUrl(kascParam) {
     await lf.pickProjectDir();
     lf.installFetchShim();
   }
+  // URL 内 userinfo(?kasc=https://user:pass@host/…)はリモート認証情報として
+  // オリジン単位で登録し、取得・記憶する URL からは取り除く
+  const urlCreds = extractUrlCredentials(kascParam);
+  if (urlCreds) {
+    registerRemoteAuth(urlCreds.origin, urlCreds.auth);
+    kascParam = urlCreds.url;
+  }
   const kascUrl = new URL(kascParam, location.href).href;
   let res;
   try {
-    res = await fetch(kascUrl, { cache: "no-store" });
+    // 401/403・CORS 遮断時はバックエンドの /api/fetch 経由+認証へ
+    // 自動フォールバックする(資格情報はダイアログまたは URL userinfo で供給)
+    res = await fetchRemoteAuth(kascUrl);
   } catch (e) {
     if (/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])/i.test(kascUrl))
       throw new Error(
@@ -2031,6 +2047,14 @@ export function writeUrlView(view, projectId) {
   if (!hasUrlView(view)) return;
   const params = new URLSearchParams(window.location.search);
   ["latitude", "longitude", "zoom", "height", "pitch", "heading"].forEach(key => params.delete(key));
+  // ?kasc= の userinfo(資格情報)は remote-auth のオリジン登録へ移し済みなので、
+  // 書き換え後の URL には残さない(アドレスバー・履歴への資格情報の残留を防ぐ。
+  // cesium の updateUrlFromCamera も同じ方針で除去済み)
+  const kascRaw = params.get("kasc");
+  if (kascRaw) {
+    const creds = extractUrlCredentials(kascRaw);
+    if (creds) params.set("kasc", creds.url);
+  }
   // 実プロジェクトへ切り替えた時は ?kasc= モードを抜けるため除去する
   if (projectId) { params.set("project", projectId); params.delete("kasc"); }
   const search = params.toString();
