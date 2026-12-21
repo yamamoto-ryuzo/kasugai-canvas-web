@@ -1,5 +1,5 @@
 {
-  "version": "7.3.7",
+  "version": "7.4.0",
   "setup": "bridge-hub-setup.exe",
   "setupZip": "bridge-hub-setup.zip"
 }
