@@ -1,8 +1,15 @@
 {
-  "generated_at": "2026-12-24T20:29:41.554369+00:00",
+  "generated_at": "2026-12-24T23:54:20.130806+00:00",
   "repo": "yamamoto-ryuzo/kasugai-canvas-web",
   "channels": {
     "stable": [
+      {
+        "version": "7.4.5",
+        "deployed_at": "2026-12-25T08:53:47+09:00",
+        "commit": "b04888b",
+        "commit_url": "https://github.com/yamamoto-ryuzo/kasugai-canvas-web/commit/b04888b",
+        "message": "Sync web/ to stable (v7.4.5)"
+      },
       {
         "version": "7.4.4",
         "deployed_at": "2026-12-25T05:29:14+09:00",
@@ -866,6 +873,13 @@
       }
     ],
     "unstable": [
+      {
+        "version": "7.4.5",
+        "deployed_at": "2026-12-25T08:53:46+09:00",
+        "commit": "b541089",
+        "commit_url": "https://github.com/yamamoto-ryuzo/kasugai-canvas-web/commit/b541089",
+        "message": "Sync web/ to unstable (v7.4.5)"
+      },
       {
         "version": "7.4.4",
         "deployed_at": "2026-12-25T05:28:55+09:00",
