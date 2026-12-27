@@ -63,6 +63,12 @@
     プロジェクトを、KASUGAI Canvas をインストールしていない環境でも
     ブラウザだけで開けます。
   </p>
+  <p>
+    このサーバレス分離(エンジン=CDN・データ=外部ホスト)が成立するのは、
+    <code>.kasc</code>+<code>canvas_data/</code> が<strong>エンジン非依存の写像形式</strong>だからです。
+    連携のコア方針は「QGIS プロジェクトを唯一の正本とし、Web 側はその写像とする(編集機能は再実装しない)」であり、
+    本ホストはその配布形態の1つです(正本: ワークスペース整備指針「コア方針 — QGIS↔Web 連携思想」)。
+  </p>
   <svg viewBox="0 0 860 190" style="width:100%;height:auto" role="img"
        aria-label="構成図">
     <defs>

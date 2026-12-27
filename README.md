@@ -10,6 +10,14 @@ KASUGAI Canvas 未インストール環境でもブラウザ再生できるよ�
 （デモ・テストデータは [kasugai_canvas_webGIS](https://yamamoto-ryuzo.github.io/kasugai_canvas_webGIS/)
 等の外部データホストが持ち、`?kasc=` で指定して再生する）。
 
+## 連携思想における位置づけ
+
+この CDN は「**QGIS プロジェクトを唯一の正本とし、Web 側はその写像とする**」
+というコア方針(正本: `C:\devin\AGENTS.md`「コア方針 — QGIS↔Web 連携思想」)の
+**配布形態の1つ**である。`.kasc`+`canvas_data/` がエンジン非依存の写像形式
+であるため、エンジン=CDN・データ=外部ホストというサーバレス分離が成立する。
+写像の交換可能性を損なう変更(特定配信形態に固有の意味論を形式へ持ち込む等)は行わない。
+
 ## 使い方・詳細
 
 **ガイド**: <https://yamamoto-ryuzo.github.io/kasugai-canvas-web/guide/>
