@@ -69,7 +69,7 @@ function flyToFeatureOrView(lat, lng, opts = {}) {
 // 実装していないツールは AI に公開しない（2D プレイヤーで 3D 操作を出さない等）
 const CHAT_TOOL_API = {
   flyTo: "flyTo", flyToFeature: "flyToFeature", zoomToExtent: "zoomToExtent",
-  setLayerVisible: "setLayerVisible", setLayerLegendVisible: "setLayerLegendVisible",
+  setLayerVisible: "setLayerVisible", setLayersVisible: "setLayersVisible", setLayerLegendVisible: "setLayerLegendVisible",
   listLayers: "listLayers", focusLayer: "focusLayer", getCamera: "getCamera",
   listBasemaps: "listBasemaps", setBasemap: "setBasemap",
   searchLocation: "searchLocation", searchPlaces: "searchPlaces", openStreetView: "openStreetView",
@@ -79,8 +79,9 @@ const CHAT_TOOL_API = {
   listFlyPaths: "listFlyPaths", playFlyPath: "playFlyPath", stopFly: "stopFly",
   setFlySettings: "setFlySettings", addFlyPath: "addFlyPath", flyRoute: "flyRoute",
   vectorSearch: "vectorSearch", getShareUrl: "getShareUrl", buildShareUrl: "buildShareUrl",
-  showReport: "showReport", listProjects: "listProjects", switchProject: "switchProject",
+  showReport: "showReport", listProjects: "listProjects", registerProject: "local:registerProject", switchProject: "switchProject",
   toggleDrawMode: "toggleDrawMode", applyInspector: "applyInspector", exportInspector: "exportInspector",
+  lizmapConvert: "lizmapConvert", lizmapApply: "lizmapApply", lizmapOpen: "lizmapOpen", lizmapStatus: "lizmapStatus",
   liveSync: "liveSync",
   checkUpdate: "checkUpdate", installUpdate: "installUpdate",
   bridgeSetup: "local:bridgeSetup",
@@ -192,6 +193,10 @@ const WEBGIS_HUB_TTL_MS = 15000;
 const MCP_BROWSER_BRIDGE_KEY = "canvasMcpBridgeEnabled";
 let mcpBrowserBridgeRunning = false;
 let mcpBrowserBridgeSession = null;
+let mcpBrowserBridgeProject = null;
+let mcpBrowserBridgeAbort = null;
+let mcpBrowserBridgeRefreshRequested = false;
+let mcpBrowserBridgeWatchInstalled = false;
 // Chrome LNA でローカル疎通がブロック確定した場合 true（denied は再プロンプト
 // されないため、ハブ未検出ではなくブロック診断へ回す判定材料）
 let webgisHubBlocked = false;
@@ -206,8 +211,22 @@ function webgisHubLnaState() {
   if (webgisHubPermWatch) return "prompt";
   return null;
 }
-function mcpBrowserBridgeEnabled() {
-  try { return sessionStorage.getItem(MCP_BROWSER_BRIDGE_KEY) === "true"; } catch (e) { return false; }
+export function mcpBrowserBridgeEnabled() {
+  let stored = null;
+  try { stored = sessionStorage.getItem(MCP_BROWSER_BRIDGE_KEY); } catch (e) {}
+  if (stored !== null) return stored === "true";
+  // ローカルアプリ版では外部AI制御を既定で使えるようにする。静的/CDN版では
+  // 起動時の Local Network Access プロンプトを避けるため従来どおり明示ONを既定とする
+  return hasBackendFeature("canvasMcp");
+}
+function installMcpBrowserBridgeWatch() {
+  if (mcpBrowserBridgeWatchInstalled) return;
+  mcpBrowserBridgeWatchInstalled = true;
+  document.addEventListener("mcp:changed", () => {
+    if (!mcpBrowserBridgeEnabled()) return;
+    mcpBrowserBridgeRefreshRequested = true;
+    mcpBrowserBridgeAbort?.abort();
+  });
 }
 function setMcpBrowserBridgeStatus(message) {
   const status = document.querySelector("#mcp-canvas-bridge-status");
@@ -235,29 +254,43 @@ function setMcpBrowserBridgeEnabled(enabled) {
   }
   const session = mcpBrowserBridgeSession;
   mcpBrowserBridgeSession = null;
+  mcpBrowserBridgeProject = null;
   if (session) void unregisterMcpBrowserSession(session);
   const endpointInput = document.querySelector("#mcp-canvas-bridge-url");
   if (endpointInput) endpointInput.value = "";
   setMcpBrowserBridgeStatus(t("mcp.canvasBridge.disabled"));
 }
-function startMcpBrowserBridge() {
+export function startMcpBrowserBridge() {
   if (mcpBrowserBridgeRunning || !mcpBrowserBridgeEnabled()) return;
+  installMcpBrowserBridgeWatch();
+  const toggle = document.querySelector("#mcp-canvas-bridge-enabled");
+  if (toggle) toggle.checked = true;
+  setMcpBrowserBridgeStatus(t("mcp.canvasBridge.connecting"));
   mcpBrowserBridgeRunning = true;
   void (async () => {
     try {
       while (mcpBrowserBridgeEnabled()) {
         try {
-          const hub = await probeWebgisHub();
-          if (!hub) {
-            const statusKey = webgisHubLnaState() === "denied"
-              ? "mcp.canvasBridge.permissionDenied"
-              : "mcp.canvasBridge.waiting";
-            setMcpBrowserBridgeStatus(t(statusKey));
-            await new Promise(resolve => setTimeout(resolve, 3000));
-            continue;
+          let base = "";
+          if (hasBackendFeature("canvasMcp")) {
+            base = window.location.origin;
+          } else {
+            const hub = await probeWebgisHub();
+            if (!hub) {
+              const statusKey = webgisHubLnaState() === "denied"
+                ? "mcp.canvasBridge.permissionDenied"
+                : "mcp.canvasBridge.waiting";
+              setMcpBrowserBridgeStatus(t(statusKey));
+              await new Promise(resolve => setTimeout(resolve, 3000));
+              continue;
+            }
+            base = mcpHubBaseUrl(hub);
           }
-          const base = mcpHubBaseUrl(hub);
-          const project = chatProjectId();
+          // project は MCP セッションの識別子。プロジェクト切替ごとに
+          // エンドポイントが変わると外部クライアントの接続が切れるため、
+          // 共有開始時のプロジェクトIDを使い続ける
+          if (!mcpBrowserBridgeProject) mcpBrowserBridgeProject = chatProjectId();
+          const project = mcpBrowserBridgeProject;
           if (mcpBrowserBridgeSession
             && (mcpBrowserBridgeSession.base !== base || mcpBrowserBridgeSession.project !== project)) {
             await unregisterMcpBrowserSession(mcpBrowserBridgeSession);
@@ -279,6 +312,10 @@ function startMcpBrowserBridge() {
             throw new Error(registration.error || `HTTP ${register.status}`);
           }
           mcpBrowserBridgeSession = { base, project, sessionId: registration.sessionId };
+          if (mcpBrowserBridgeRefreshRequested) {
+            mcpBrowserBridgeRefreshRequested = false;
+            continue;
+          }
           const endpoint = `${base}/mcp/${encodeURIComponent(project)}`;
           const endpointInput = document.querySelector("#mcp-canvas-bridge-url");
           if (endpointInput) endpointInput.value = endpoint;
@@ -289,10 +326,19 @@ function startMcpBrowserBridge() {
             sessionId: registration.sessionId,
             wait: "25",
           });
-          const actionsResponse = await fetch(`${base}/mcp/browser/actions?${query}`, {
-            cache: "no-store",
-            signal: AbortSignal.timeout(30000),
-          });
+          const pollAbort = new AbortController();
+          mcpBrowserBridgeAbort = pollAbort;
+          const pollTimeout = setTimeout(() => pollAbort.abort(), 30000);
+          let actionsResponse;
+          try {
+            actionsResponse = await fetch(`${base}/mcp/browser/actions?${query}`, {
+              cache: "no-store",
+              signal: pollAbort.signal,
+            });
+          } finally {
+            clearTimeout(pollTimeout);
+            if (mcpBrowserBridgeAbort === pollAbort) mcpBrowserBridgeAbort = null;
+          }
           const actionsData = await actionsResponse.json().catch(() => ({}));
           if (!actionsResponse.ok) throw new Error(actionsData.error || `HTTP ${actionsResponse.status}`);
 
@@ -321,6 +367,10 @@ function startMcpBrowserBridge() {
           }
         } catch (error) {
           if (!mcpBrowserBridgeEnabled()) break;
+          if (mcpBrowserBridgeRefreshRequested) {
+            mcpBrowserBridgeRefreshRequested = false;
+            continue;
+          }
           setMcpBrowserBridgeStatus(t("mcp.canvasBridge.error", {
             error: String(error?.message || error),
           }));
@@ -329,6 +379,7 @@ function startMcpBrowserBridge() {
       }
     } finally {
       mcpBrowserBridgeRunning = false;
+      mcpBrowserBridgeProject = null;
     }
   })();
 }
@@ -2009,6 +2060,28 @@ const CHAT_TOOLS = [{
       },
     },
     {
+      name: "setLayersVisible",
+      description: "複数レイヤの表示/非表示を1回のバッチで切り替える。統合レイヤやテーマ操作など、多数レイヤを同時に切り替える場合に使う",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          changes: {
+            type: "ARRAY",
+            description: "変更指定の配列。各要素は name(レイヤ名/ID)と visible を持つ",
+            items: {
+              type: "OBJECT",
+              properties: {
+                name: { type: "STRING", description: "レイヤ名またはID(listLayersで確認)" },
+                visible: { type: "BOOLEAN", description: "trueで表示、falseで非表示" },
+              },
+              required: ["name", "visible"],
+            },
+          },
+        },
+        required: ["changes"],
+      },
+    },
+    {
       name: "setLayerLegendVisible",
       description: "レイヤーの凡例(条件別シンボル)単位で表示/非表示を切り替える。style=(QML)の単一・分類・段階・ルールベースレンダラを持つレイヤーで有効(ヒートマップ/クラスタ表示は対象外)。凡例ラベルは listLayers の legend で確認できる。QML ラベル(配置/縮尺/背景/衝突回避等)は各エンジンが自動適用する",
       parameters: {
@@ -2300,6 +2373,17 @@ const CHAT_TOOLS = [{
       parameters: { type: "OBJECT", properties: {} },
     },
     {
+      name: "registerProject",
+      description: "ローカルPC上の .kasc+canvas_data/ プロジェクトを Canvas へ登録し projectId を返す。QGIS geo_webview の kasugaiExport 出力などを取り込むときに使う。path は .kasc ファイルの絶対パス。登録後は switchProject で切り替えられる。ローカルサーバー版のみ",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          path: { type: "STRING", description: ".kasc ファイルのローカル絶対パス" },
+        },
+        required: ["path"],
+      },
+    },
+    {
       name: "switchProject",
       description: "プロジェクトを切り替える。レイヤ・カメラプリセット等の設定全体が入れ替わるので、ユーザーが明示した場合のみ使う",
       parameters: {
@@ -2329,6 +2413,57 @@ const CHAT_TOOLS = [{
     {
       name: "exportInspector",
       description: "現在の設定を.kascファイルとしてエクスポート(ダウンロード)する",
+      parameters: { type: "OBJECT", properties: {} },
+    },
+    {
+      name: "lizmapConvert",
+      description: "Lizmap Web Client の地図URL・サービスURL・getProjectConfig URLを .kasc へ変換し、本文・警告・レイヤ数を返す。地図へは適用しない。WMSモードはQMLをサーバ側再現、WFSモードは公開FeatureTypeをベクターとして取り込む",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          url: { type: "STRING", description: "Lizmap の /view/map?repository=…&project=…、service URL、または getProjectConfig URL。configJson の metadata から推定できる場合は省略可" },
+          repository: { type: "STRING", description: "URLに無い場合の repository" },
+          project: { type: "STRING", description: "URLに無い場合の project" },
+          vectorMode: { type: "STRING", description: "wms(既定)=WMS描画優位 / wfs=WFSベクター優位" },
+          capabilities: { type: "BOOLEAN", description: "WMS GetCapabilities からタイトル・グループ・順序も取得するか(既定true)" },
+          configJson: { type: "STRING", description: "省略可。Lizmapプラグイン出力 .qgs.cfg の JSON 文字列。指定時は getProjectConfig を省略し、この設定を直接変換する" },
+          qgsXml: { type: "STRING", description: "省略可。対になる QGIS プロジェクト .qgs の XML 文字列。Capabilities 未取得時にグループ・順序・プロジェクトタイトルと WFSLayers 公開設定を補完する" },
+        },
+      },
+    },
+    {
+      name: "lizmapApply",
+      description: "Lizmap プロジェクトを .kasc へ変換して現在の Canvas プロジェクトへ適用する。mode=replace はインスペクタ全体を置き換え、mode=append は既存設定へレイヤ行だけ追加する。replace は現在設定が失われるためユーザーが明示した場合のみ使う",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          url: { type: "STRING", description: "Lizmap の /view/map?repository=…&project=…、service URL、または getProjectConfig URL。configJson の metadata から推定できる場合は省略可" },
+          repository: { type: "STRING", description: "URLに無い場合の repository" },
+          project: { type: "STRING", description: "URLに無い場合の project" },
+          vectorMode: { type: "STRING", description: "wms(既定)=WMS描画優位 / wfs=WFSベクター優位" },
+          capabilities: { type: "BOOLEAN", description: "WMS GetCapabilities からタイトル・グループ・順序も取得するか(既定true)" },
+          configJson: { type: "STRING", description: "省略可。Lizmapプラグイン出力 .qgs.cfg の JSON 文字列。指定時は getProjectConfig を省略し、この設定を直接変換する" },
+          qgsXml: { type: "STRING", description: "省略可。対になる QGIS プロジェクト .qgs の XML 文字列。Capabilities 未取得時にグループ・順序・プロジェクトタイトルと WFSLayers 公開設定を補完する" },
+          mode: { type: "STRING", description: "replace(既定)=現在のインスペクタを置換 / append=既存へレイヤ追加" },
+        },
+      },
+    },
+    {
+      name: "lizmapOpen",
+      description: "指定した Lizmap プロジェクトの正確な正本画面(/view/map?repository=…&project=…)を新しいタブで開く。ログイン・ユーザー管理は Lizmap 側で行う",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          url: { type: "STRING", description: "Lizmap の地図/サービス/getProjectConfig URL" },
+          repository: { type: "STRING", description: "URLに無い場合の repository" },
+          project: { type: "STRING", description: "URLに無い場合の project" },
+        },
+        required: ["url"],
+      },
+    },
+    {
+      name: "lizmapStatus",
+      description: "Lizmap 連携の診断状態を返す。LIZMAPタブ・kasugaiApi メソッド・インスペクタ内 link: Lizmap・ベースマップコントロールの Lizmap ボタン・バックエンドプロキシ機能を確認できる",
       parameters: { type: "OBJECT", properties: {} },
     },
     {
@@ -3274,6 +3409,7 @@ function activeChatTools() {
     .filter(d => d.name !== "publishPlugin" || hasBackendFeature("pluginWrite"))
     .filter(d => !["searchPlaces", "openStreetView"].includes(d.name) || hasMapsKey)
     .filter(d => !["listDataFiles", "saveDataFile", "deleteDataFile"].includes(d.name) || hasBackendFeature("fileWrite"))
+    .filter(d => d.name !== "registerProject" || hasBackendFeature("projectWrite"))
     // 更新・停止はローカルサーバー版のみ（静的配信では非公開）
     .filter(d => !["checkUpdate", "installUpdate"].includes(d.name) || hasBackendFeature("update"))
     .filter(d => d.name !== "shutdownApp" || hasBackendFeature("shutdown"))
@@ -3347,8 +3483,10 @@ function getChatSandbox() {
 }
 
 // サンドボックスへ公開しないAPI（キー等の機密を外部送信されるのを防ぐ。
-// プラグイン書き込み系は確認ダイアログを迂回できるためブロックする）
-const CHAT_SANDBOX_BLOCKED_API = new Set(["getGoogleApiKey", "getGoogleMapsApiKey", "getGoogleMapsWsApiKey", "getGeminiModel", "applyInspector", "shutdownApp", "installUpdate", "saveStoragePlugin", "removeStoragePlugin", "setStoragePluginEnabled", "setStoragePluginError", "publishStoragePlugin", "saveDataFile", "deleteDataFile", "controlUi", "setLayerFilter"]);
+// プラグイン書き込み系は確認ダイアログを迂回できるためブロックする。
+// executeChatTool もブロックする: これを経由すると個別に遮断したAPIや
+// MCP書き込みツールへ迂回できてしまうため）
+const CHAT_SANDBOX_BLOCKED_API = new Set(["getGoogleApiKey", "getGoogleMapsApiKey", "getGoogleMapsWsApiKey", "getGeminiModel", "executeChatTool", "mcp", "applyInspector", "lizmapApply", "shutdownApp", "installUpdate", "saveStoragePlugin", "removeStoragePlugin", "setStoragePluginEnabled", "setStoragePluginError", "publishStoragePlugin", "saveDataFile", "deleteDataFile", "controlUi", "setLayerFilter"]);
 
 // サンドボックスからの api.XXX 呼び出しを kasugaiApi に橋渡しする
 window.addEventListener("message", async event => {
@@ -3519,6 +3657,11 @@ export async function executeChatTool(name, args = {}) {
     const ok = window.kasugaiApi.setLayerVisible(args.name, args.visible);
     return { ok, message: ok ? undefined : t("tool.layerNotFound", { name: args.name }) };
   }
+  if (name === "setLayersVisible") {
+    const result = window.kasugaiApi.setLayersVisible(args.changes || []);
+    return { ...result, ok: result?.ok !== false && !(result?.missing || []).length,
+      message: (result?.missing || []).length ? `missing: ${result.missing.join(", ")}` : undefined };
+  }
   if (name === "setLayerLegendVisible") {
     const ok = window.kasugaiApi.setLayerLegendVisible(args.name, args.label, args.visible);
     return { ok, message: ok ? undefined : t("tool.legendNotFound", { name: args.name }) };
@@ -3608,6 +3751,31 @@ export async function executeChatTool(name, args = {}) {
   if (name === "buildShareUrl") return { url: window.kasugaiApi.buildShareUrl(args) };
   if (name === "showReport") return window.kasugaiApi.showReport(args);
   if (name === "listProjects") return { projects: window.kasugaiApi.listProjects() };
+  if (name === "registerProject") {
+    try {
+      const res = await fetch(backendUrl("/api/projects/register"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: args.path }),
+      });
+      const raw = await res.text();
+      let data = {};
+      try { data = JSON.parse(raw); } catch (_) {}
+      if (!res.ok || data.ok === false) {
+        return { ok: false, message: data.message || data.error || raw || `HTTP ${res.status}` };
+      }
+      const select = document.querySelector("#project-select");
+      if (data.id && select && ![...select.options].some(o => o.value === data.id)) {
+        const opt = document.createElement("option");
+        opt.value = data.id;
+        opt.textContent = data.title || data.id;
+        select.append(opt);
+      }
+      return { ...data, ok: true };
+    } catch (error) {
+      return { ok: false, message: String(error && error.message || error) };
+    }
+  }
   if (name === "switchProject") {
     const ok = await window.kasugaiApi.switchProject(args.projectId);
     return { ok, message: ok ? undefined : t("tool.projectNotFound", { name: args.projectId }) };
@@ -3621,6 +3789,13 @@ export async function executeChatTool(name, args = {}) {
     return { ok: window.kasugaiApi.applyInspector(args.text) };
   }
   if (name === "exportInspector") return { ok: window.kasugaiApi.exportInspector() };
+  if (["lizmapConvert", "lizmapApply", "lizmapOpen", "lizmapStatus"].includes(name)) {
+    try {
+      return await window.kasugaiApi[name](args);
+    } catch (error) {
+      return { ok: false, message: String(error && error.message || error) };
+    }
+  }
   if (name === "checkUpdate") {
     const r = await window.kasugaiApi.checkUpdate();
     return r && typeof r === "object" ? r : { ok: !!r };
