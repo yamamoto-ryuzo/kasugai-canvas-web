@@ -423,7 +423,9 @@ function bootLizmapFromUrl(api, engine) {
     console.info("[lizmap-boot] ?kasc=/?project= が指定されているため ?lizmap= は適用しません(明示プロジェクト優先)");
     return;
   }
-  const vectorMode = /^(wfs|vector|vectors)$/i.test(String(params.get("lizmap-vector") || "")) ? "wfs" : "wms";
+  // lizmap-vector=wfs/wms で強制指定。未指定時は auto(WFS 公開レイヤのみベクター化)
+  const vp = String(params.get("lizmap-vector") || "").toLowerCase();
+  const vectorMode = /^(wfs|vector|vectors)$/.test(vp) ? "wfs" : vp === "wms" ? "wms" : "auto";
 
   // 起動ベール: ?lizmap= 起動では初期プロジェクト(東京デモ)が一瞬表示される
   // のを防ぐため、適用が終わるまで画面全体を覆う。エンジンが初期プロジェクト
@@ -522,6 +524,7 @@ export function mountLizmapImportUI(container, api, {
   const vectorMode = document.createElement("select");
   vectorMode.id = id("vector-mode");
   vectorMode.innerHTML = `
+    <option value="auto">自動（WFS公開=ベクター、他=WMS）</option>
     <option value="wms">WMS描画優位（QMLをサーバ再現）</option>
     <option value="wfs">WFSベクター優位（属性・検索・3D）</option>`;
   if (["wfs", "vector", "vectors"].includes(String(manifest?.options?.vectorMode || "").toLowerCase())) vectorMode.value = "wfs";

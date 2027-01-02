@@ -649,7 +649,7 @@ export async function lizmapConfigToKasc(config, {
   capabilitiesXml = "",
   qgsXml = "",
   wfsCapabilitiesXml = "",
-  vectorMode = "wms",
+  vectorMode = "auto",
   wmsVersion = "1.3.0",
   wfsVersion = "1.1.0",
   generatedComment = true,
@@ -674,7 +674,9 @@ export async function lizmapConfigToKasc(config, {
   }
 
   let wfsCaps = null;
-  const wantsWfsVector = ["wfs", "vector", "vectors"].includes(String(vectorMode || "").toLowerCase());
+  // auto(既定): WFS 公開レイヤはベクター、それ以外は WMS という作者意図ハイブリッド。
+  // wfs 強制も同じフォールバック構造で、wms 強制のみ全レイヤ画像化する
+  const wantsWfsVector = ["auto", "wfs", "vector", "vectors"].includes(String(vectorMode || "").toLowerCase());
   if (wfsCapabilitiesXml) {
     try { wfsCaps = extractWfsCapabilities(wfsCapabilitiesXml); }
     catch (e) { warnings.push(`WFS Capabilities の解析に失敗: ${e.message}`); }
