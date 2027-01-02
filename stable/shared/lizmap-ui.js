@@ -429,17 +429,35 @@ function bootLizmapFromUrl(api, engine) {
   // のを防ぐため、適用が終わるまで画面全体を覆う。エンジンが初期プロジェクト
   // 読込をスキップする場合(window.__kasugaiLizmapSkipsInitial)は読込自体も
   // 走らないが、スキップ未対応エンジンでも表示上は Tokyo を見せない
+  // 進捗表示付きベール。CDN 版は GitHub Pages からのモジュール取得に加えて
+  // getProjectConfig→GetCapabilities→変換→レイヤ構築が逐次走るため数秒〜
+  // 十数秒かかり得る。止まっているように見えないよう、段階メッセージと
+  // 経過秒数・スピナーを出し続ける
   const veil = document.createElement("div");
   veil.id = "lizmap-boot-veil";
   veil.style.cssText =
     "position:fixed;inset:0;z-index:99999;background:#f4f7f8;display:flex;" +
     "align-items:center;justify-content:center;flex-direction:column;gap:10px;" +
     "font:14px/1.5 system-ui,sans-serif;color:#37505c;";
+  const spinCss = "width:26px;height:26px;border:3px solid #c9d8de;border-top-color:#3a7ca5;border-radius:50%;animation:lizmapveilspin 0.9s linear infinite;";
   veil.innerHTML =
+    '<style>@keyframes lizmapveilspin{to{transform:rotate(360deg)}}</style>' +
     '<div style="font-size:15px;font-weight:600;">KASUGAI Canvas</div>' +
-    '<div>Lizmap プロジェクトを読み込んでいます…</div>';
+    '<div style="' + spinCss + '"></div>' +
+    '<div id="lizmap-veil-status">Lizmap プロジェクトへ接続しています…</div>' +
+    '<div id="lizmap-veil-elapsed" style="font-size:11px;color:#8aa0aa;">0.0 秒経過</div>';
   (document.body || document.documentElement).appendChild(veil);
-  const removeVeil = () => { veil.style.opacity = "0"; veil.style.transition = "opacity .4s"; setTimeout(() => veil.remove(), 450); };
+  const veilStatus = veil.querySelector("#lizmap-veil-status");
+  const veilElapsed = veil.querySelector("#lizmap-veil-elapsed");
+  const bootT0 = performance.now();
+  const veilTimer = setInterval(() => {
+    if (veilElapsed) veilElapsed.textContent = ((performance.now() - bootT0) / 1000).toFixed(1) + " 秒経過";
+  }, 200);
+  const setVeilStatus = (msg) => { if (veilStatus && msg) veilStatus.textContent = msg; };
+  const removeVeil = () => {
+    clearInterval(veilTimer);
+    veil.style.opacity = "0"; veil.style.transition = "opacity .4s"; setTimeout(() => veil.remove(), 450);
+  };
 
   (async () => {
     if (window.__kasugaiLizmapSkipsInitial) {
@@ -465,8 +483,12 @@ function bootLizmapFromUrl(api, engine) {
       await new Promise(r => setTimeout(r, 400));
     }
     try {
-      const out = await api.lizmapApply(raw, { vectorMode });
+      const out = await api.lizmapApply(raw, {
+        vectorMode,
+        onStatus: (msg) => setVeilStatus(msg),
+      });
       console.log(`[lizmap-boot] ${engine || "engine"}: applied "${out.title}" (${out.layerCount} layers)`, out.warnings || []);
+      setVeilStatus(`${out.layerCount} レイヤを構築しています…`);
       // カメラの flyTo 完了を待たずにベールを開ける(飛行中の描画は正しい
       // プロジェクトなので見せてよい)。僅かに遅らせレイヤ構築の山を避ける
       setTimeout(removeVeil, 1200);
