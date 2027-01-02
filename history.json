@@ -1,8 +1,15 @@
 {
-  "generated_at": "2027-01-02T14:28:42.525646+00:00",
+  "generated_at": "2027-01-02T14:39:00.990976+00:00",
   "repo": "yamamoto-ryuzo/kasugai-canvas-web",
   "channels": {
     "stable": [
+      {
+        "version": "7.5.0",
+        "deployed_at": "2027-01-02T23:38:29+09:00",
+        "commit": "5087d6a",
+        "commit_url": "https://github.com/yamamoto-ryuzo/kasugai-canvas-web/commit/5087d6a",
+        "message": "Sync web/ to stable (v7.5.0)"
+      },
       {
         "version": "7.5.0",
         "deployed_at": "2027-01-02T23:28:14+09:00",
